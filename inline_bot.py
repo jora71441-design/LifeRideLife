@@ -22,9 +22,10 @@ from github_uploader import ADMIN_ID, resolve_repo_path, commit_file_to_github
 from pressure_widget import send_pressure_widget
 from opencycle_pipeline import (
     TELEGRAM_CAPTION_HARD_LIMIT,
-    generate_studio_photo_async,
     parse_price_edit_input,
+    prepare_edited_caption_html,
     prepare_opencycle_post,
+    rendered_caption_length,
     trigger_catalog_update_workflow,
     update_caption_price,
 )
@@ -40,11 +41,13 @@ BASE_IMG_URL = "https://jora71441-design.github.io/LifeRideLife"
 
 ALBUM_BUFFER_DELAY = 2.0
 MAX_DRAFTS_IN_MEMORY = 20
+IMAGE_DOC_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp")
 
 _catalog_cache = {"timestamp": 0, "items": {}}
 _album_buffers: dict[str, dict[str, Any]] = {}
 _drafts: dict[str, dict[str, Any]] = {}
 _admin_editing_draft_id: dict[int, str] = {}
+_admin_photo_replace_draft_id: dict[int, str] = {}
 _background_tasks: set[asyncio.Task[Any]] = set()
 
 
@@ -74,7 +77,7 @@ async def cmd_ping(message: types.Message):
     if message.from_user and message.from_user.id == ADMIN_ID:
         await message.answer(
             "🟢 Помощник Life Ride Life на связи.\n"
-            "• Перешли пост или альбом с велосипедом (OpenCycle) — подготовлю студийное фото и карточку для канала.\n"
+            "• Перешли пост или альбом с велосипедом (OpenCycle) — подготовлю карточку для канала, затем можно сразу прислать готовое фото на замену.\n"
             "• Отправь файл документом — залью в репозиторий GitHub.\n"
             "• Отправь /test_calc — протестировать микровиджет давления (Bot API 10.4)."
         )
@@ -99,25 +102,54 @@ async def cmd_test_calc(message: types.Message):
 
 @dp.message(Command("cancel_edit"))
 async def cmd_cancel_edit(message: types.Message):
-    """Отменяет режим редактирования текста/цены черновика для администратора."""
+    """Отменяет режим редактирования текста/цены или ожидания фото для администратора."""
     if not message.from_user or message.from_user.id != ADMIN_ID:
         return
-    if _admin_editing_draft_id.pop(ADMIN_ID, None):
-        await message.answer("↩️ Редактирование черновика отменено.")
+    canceled_text = _admin_editing_draft_id.pop(ADMIN_ID, None)
+    canceled_photo = _admin_photo_replace_draft_id.pop(ADMIN_ID, None)
+    if canceled_text or canceled_photo:
+        await message.answer("↩️ Режим правки черновика отменён.")
     else:
         await message.answer("Сейчас нет активной правки черновика.")
 
 
+def _is_image_document(doc: types.Document) -> bool:
+    mime = (doc.mime_type or "").lower()
+    if mime.startswith("image/"):
+        return True
+    filename = (doc.file_name or "").lower()
+    return filename.endswith(IMAGE_DOC_EXTENSIONS)
+
+
 @dp.message(F.document)
 async def handle_admin_document(message: types.Message):
-    """Принимает файлы кода только от администратора и коммитит их в GitHub."""
+    """Принимает фото-документы для замены фото в активном черновике либо файлы кода для GitHub."""
     if not message.from_user or message.from_user.id != ADMIN_ID:
         return
 
     doc = message.document
     filename = doc.file_name or "uploaded_file"
+
+    # Если прислан image document (без сжатия) при активном черновике — заменяем фото карточки КАК ЕСТЬ
+    if not _is_forwarded_message(message) and _is_image_document(doc):
+        explicit_replace = bool(_admin_photo_replace_draft_id.get(ADMIN_ID))
+        has_repo_caption = bool((message.caption or "").strip())
+        target_draft = _get_target_draft_for_photo_replace(message.chat.id)
+        if target_draft and (explicit_replace or not has_repo_caption):
+            try:
+                file_info = await bot.get_file(doc.file_id)
+                file_io = await bot.download_file(file_info.file_path)
+                photo_bytes = file_io.read()
+                await _replace_draft_photo(target_draft, photo_bytes, filename)
+            except Exception as e:
+                await message.answer(
+                    f"❌ Не удалось заменить фото:\n<code>{html.escape(str(e)[:400])}</code>",
+                    parse_mode="HTML",
+                )
+            return
+
     status_msg = await message.answer(
-        f"⏳ Загружаю <code>{filename}</code> в GitHub...",
+        f"⏳ Загружаю <code>{html.escape(filename)}</code> в GitHub...",
         parse_mode="HTML"
     )
 
@@ -171,8 +203,8 @@ def _build_draft_keyboard(draft_id: str) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
-                    text="🔄 Перегенерить фото",
-                    callback_data=f"oc:regen:{draft_id}",
+                    text="🖼 Заменить фото",
+                    callback_data=f"oc:photo:{draft_id}",
                 ),
                 InlineKeyboardButton(
                     text="✏️ Править текст/цену",
@@ -204,15 +236,71 @@ def _save_draft(draft: dict[str, Any]) -> None:
     _drafts[draft["draft_id"]] = draft
 
 
+def _get_target_draft_for_photo_replace(chat_id: int) -> dict[str, Any] | None:
+    """Возвращает черновик для замены фото (сначала явно выбранный, иначе последний активный)."""
+    explicit_id = _admin_photo_replace_draft_id.get(ADMIN_ID)
+    if explicit_id:
+        draft = _drafts.get(explicit_id)
+        if draft and draft.get("status") == "ready" and draft.get("chat_id") == chat_id:
+            return draft
+        _admin_photo_replace_draft_id.pop(ADMIN_ID, None)
+
+    for draft in reversed(list(_drafts.values())):
+        if draft.get("status") == "ready" and draft.get("chat_id") == chat_id:
+            return draft
+    return None
+
+
+async def _replace_draft_photo(
+    draft: dict[str, Any],
+    new_photo_bytes: bytes,
+    filename: str,
+) -> None:
+    """Заменяет фото в активном черновике КАК ЕСТЬ (без logo_lrl.png) и обновляет превью."""
+    draft_id = draft["draft_id"]
+    chat_id = draft["chat_id"]
+    draft["photo_bytes"] = new_photo_bytes
+    draft["photo_filename"] = filename or f"life_ride_life_{draft_id}.jpg"
+    if _admin_photo_replace_draft_id.get(ADMIN_ID) == draft_id:
+        _admin_photo_replace_draft_id.pop(ADMIN_ID, None)
+
+    media = InputMediaPhoto(
+        media=BufferedInputFile(new_photo_bytes, filename=draft["photo_filename"]),
+        caption=draft["caption"],
+        parse_mode="HTML",
+    )
+    try:
+        await bot.edit_message_media(
+            chat_id=chat_id,
+            message_id=draft["preview_message_id"],
+            media=media,
+            reply_markup=_build_draft_keyboard(draft_id),
+        )
+    except Exception:
+        new_msg = await bot.send_photo(
+            chat_id=chat_id,
+            photo=BufferedInputFile(new_photo_bytes, filename=draft["photo_filename"]),
+            caption=draft["caption"],
+            parse_mode="HTML",
+            reply_markup=_build_draft_keyboard(draft_id),
+        )
+        draft["preview_message_id"] = new_msg.message_id
+
+    await bot.send_message(
+        chat_id=chat_id,
+        text="✅ Фото обновлено в превью (без изменений и водяных знаков). Можно публиковать!",
+    )
+
+
 async def _run_opencycle_pipeline(
     chat_id: int,
     source_text: str,
     photos: list[dict[str, Any]],
 ) -> None:
-    """Скачивает исходное фото, запускает анализ + студийную генерацию и шлёт превью админу."""
+    """Скачивает исходное фото, генерирует текст карточки через Gemini и шлёт превью с исходным фото."""
     status_msg = await bot.send_message(
         chat_id=chat_id,
-        text="⏳ Анализирую модель и готовлю студийное фото...",
+        text="⏳ Анализирую модель и готовлю текст карточки...",
     )
 
     try:
@@ -224,13 +312,15 @@ async def _run_opencycle_pipeline(
         prepared = await prepare_opencycle_post(source_text, source_photo_bytes)
 
         draft_id = secrets.token_hex(4)
+        photo_filename = f"life_ride_life_{draft_id}.jpg"
         preview_msg = await bot.send_photo(
             chat_id=chat_id,
             photo=BufferedInputFile(
-                prepared.studio_photo_bytes,
-                filename=f"life_ride_life_{draft_id}.jpg",
+                prepared.photo_bytes,
+                filename=photo_filename,
             ),
             caption=prepared.caption,
+            parse_mode="HTML",
             reply_markup=_build_draft_keyboard(draft_id),
         )
 
@@ -239,8 +329,8 @@ async def _run_opencycle_pipeline(
                 "draft_id": draft_id,
                 "chat_id": chat_id,
                 "source_text": source_text,
-                "source_photo_bytes": source_photo_bytes,
-                "studio_photo_bytes": prepared.studio_photo_bytes,
+                "photo_bytes": prepared.photo_bytes,
+                "photo_filename": photo_filename,
                 "caption": prepared.caption,
                 "parsed_data": prepared.parsed_data,
                 "preview_message_id": preview_msg.message_id,
@@ -252,18 +342,6 @@ async def _run_opencycle_pipeline(
             await status_msg.delete()
         except Exception:
             pass
-
-        if prepared.image_warning:
-            await bot.send_message(
-                chat_id=chat_id,
-                reply_to_message_id=preview_msg.message_id,
-                text=(
-                    "⚠️ ИИ-фото студии не сгенерировано — на превью исходное фото из поста с логотипом Life Ride Life. "
-                    "Можно опубликовать так или нажать «🔄 Перегенерить фото».\n"
-                    f"Причина:\n<code>{html.escape(prepared.image_warning[:3000])}</code>"
-                ),
-                parse_mode="HTML",
-            )
     except Exception as e:
         await status_msg.edit_text(
             f"❌ Не удалось подготовить карточку:\n<code>{html.escape(str(e)[:3500])}</code>",
@@ -289,14 +367,34 @@ async def _flush_album_after_delay(buffer_key: str) -> None:
 
 
 @dp.message(F.photo)
-async def handle_forwarded_bike_photo(message: types.Message):
-    """Принимает пересланные фото/альбомы строго от администратора (ID 303365656)."""
+async def handle_admin_photo(message: types.Message):
+    """Обрабатывает пересланные посты/альбомы (OpenCycle) и прямую загрузку фото для замены в черновике."""
     if not message.from_user or message.from_user.id != ADMIN_ID:
-        return
-    if not _is_forwarded_message(message):
         return
 
     best_size = message.photo[-1]
+
+    # Непересланное фото от админа: если есть активный черновик — сразу заменяем фото в превью КАК ЕСТЬ
+    if not _is_forwarded_message(message):
+        target_draft = _get_target_draft_for_photo_replace(message.chat.id)
+        if not target_draft:
+            return
+        try:
+            file_info = await bot.get_file(best_size.file_id)
+            file_io = await bot.download_file(file_info.file_path)
+            new_photo_bytes = file_io.read()
+            await _replace_draft_photo(
+                target_draft,
+                new_photo_bytes,
+                f"life_ride_life_{target_draft['draft_id']}.jpg",
+            )
+        except Exception as e:
+            await message.answer(
+                f"❌ Не удалось заменить фото:\n<code>{html.escape(str(e)[:400])}</code>",
+                parse_mode="HTML",
+            )
+        return
+
     photo_meta = {
         "file_id": best_size.file_id,
         "width": best_size.width or 0,
@@ -362,12 +460,13 @@ async def handle_admin_draft_edit(message: types.Message):
         updated_caption = update_caption_price(draft["caption"], new_price)
         feedback = "✅ Цена и хэштег бюджета обновлены."
     else:
-        updated_caption = raw_text
+        updated_caption = prepare_edited_caption_html(raw_text)
         feedback = "✅ Текст карточки обновлён."
 
-    if len(updated_caption) > TELEGRAM_CAPTION_HARD_LIMIT:
+    visible_len = rendered_caption_length(updated_caption)
+    if visible_len > TELEGRAM_CAPTION_HARD_LIMIT:
         await message.answer(
-            f"⚠️ Текст слишком длинный: {len(updated_caption)} символов "
+            f"⚠️ Текст слишком длинный: {visible_len} символов "
             f"(лимит подписи к фото — {TELEGRAM_CAPTION_HARD_LIMIT}). "
             "Сократи текст и отправь его снова, либо /cancel_edit."
         )
@@ -381,73 +480,23 @@ async def handle_admin_draft_edit(message: types.Message):
             chat_id=draft["chat_id"],
             message_id=draft["preview_message_id"],
             caption=updated_caption,
+            parse_mode="HTML",
             reply_markup=_build_draft_keyboard(draft_id),
         )
     except Exception:
         new_msg = await bot.send_photo(
             chat_id=draft["chat_id"],
             photo=BufferedInputFile(
-                draft["studio_photo_bytes"],
-                filename=f"life_ride_life_{draft_id}.jpg",
+                draft["photo_bytes"],
+                filename=draft.get("photo_filename", f"life_ride_life_{draft_id}.jpg"),
             ),
             caption=updated_caption,
+            parse_mode="HTML",
             reply_markup=_build_draft_keyboard(draft_id),
         )
         draft["preview_message_id"] = new_msg.message_id
 
     await message.answer(feedback)
-
-
-async def _regenerate_draft_photo(draft_id: str) -> None:
-    draft = _drafts.get(draft_id)
-    if not draft or draft.get("status") != "ready":
-        return
-
-    chat_id = draft["chat_id"]
-    status_msg = await bot.send_message(
-        chat_id=chat_id,
-        text="🔄 Генерирую новый дубль студийного фото...",
-    )
-
-    try:
-        new_photo_bytes = await generate_studio_photo_async(draft["source_photo_bytes"])
-        draft["studio_photo_bytes"] = new_photo_bytes
-
-        media = InputMediaPhoto(
-            media=BufferedInputFile(
-                new_photo_bytes,
-                filename=f"life_ride_life_{draft_id}_v2.jpg",
-            ),
-            caption=draft["caption"],
-        )
-        try:
-            await bot.edit_message_media(
-                chat_id=chat_id,
-                message_id=draft["preview_message_id"],
-                media=media,
-                reply_markup=_build_draft_keyboard(draft_id),
-            )
-        except Exception:
-            new_msg = await bot.send_photo(
-                chat_id=chat_id,
-                photo=BufferedInputFile(
-                    new_photo_bytes,
-                    filename=f"life_ride_life_{draft_id}_v2.jpg",
-                ),
-                caption=draft["caption"],
-                reply_markup=_build_draft_keyboard(draft_id),
-            )
-            draft["preview_message_id"] = new_msg.message_id
-
-        try:
-            await status_msg.delete()
-        except Exception:
-            pass
-    except Exception as e:
-        await status_msg.edit_text(
-            f"❌ Не удалось перегенерировать фото:\n<code>{html.escape(str(e)[:3500])}</code>",
-            parse_mode="HTML",
-        )
 
 
 @dp.callback_query(F.data.startswith("oc:"))
@@ -479,14 +528,17 @@ async def handle_opencycle_callback(callback: types.CallbackQuery):
             sent = await bot.send_photo(
                 chat_id=CHANNEL_ID,
                 photo=BufferedInputFile(
-                    draft["studio_photo_bytes"],
-                    filename=f"life_ride_life_{draft_id}.jpg",
+                    draft["photo_bytes"],
+                    filename=draft.get("photo_filename", f"life_ride_life_{draft_id}.jpg"),
                 ),
                 caption=draft["caption"],
+                parse_mode="HTML",
             )
             draft["status"] = "published"
             if _admin_editing_draft_id.get(ADMIN_ID) == draft_id:
                 _admin_editing_draft_id.pop(ADMIN_ID, None)
+            if _admin_photo_replace_draft_id.get(ADMIN_ID) == draft_id:
+                _admin_photo_replace_draft_id.pop(ADMIN_ID, None)
 
             try:
                 await bot.edit_message_reply_markup(
@@ -519,12 +571,22 @@ async def handle_opencycle_callback(callback: types.CallbackQuery):
             )
         return
 
-    if action == "regen":
+    if action == "photo":
         if draft.get("status") != "ready":
             await callback.answer("Черновик уже закрыт.", show_alert=True)
             return
-        await callback.answer("Готовлю новый дубль студийного фото...")
-        _spawn_background_task(_regenerate_draft_photo(draft_id))
+        _admin_photo_replace_draft_id[ADMIN_ID] = draft_id
+        if _admin_editing_draft_id.get(ADMIN_ID) == draft_id:
+            _admin_editing_draft_id.pop(ADMIN_ID, None)
+        await callback.answer("Отправь новое фото в чат")
+        await bot.send_message(
+            chat_id=draft["chat_id"],
+            text=(
+                "🖼 Жду новое готовое фото.\n"
+                "Отправь его обычным фото или файлом без сжатия — помощник сразу обновит превью как есть (без логотипа).\n"
+                "• /cancel_edit — отменить ожидание."
+            ),
+        )
         return
 
     if action == "edit":
@@ -532,6 +594,8 @@ async def handle_opencycle_callback(callback: types.CallbackQuery):
             await callback.answer("Черновик уже закрыт.", show_alert=True)
             return
         _admin_editing_draft_id[ADMIN_ID] = draft_id
+        if _admin_photo_replace_draft_id.get(ADMIN_ID) == draft_id:
+            _admin_photo_replace_draft_id.pop(ADMIN_ID, None)
         await callback.answer("Жду новый текст или цену")
         await bot.send_message(
             chat_id=draft["chat_id"],
@@ -550,6 +614,8 @@ async def handle_opencycle_callback(callback: types.CallbackQuery):
         _drafts.pop(draft_id, None)
         if _admin_editing_draft_id.get(ADMIN_ID) == draft_id:
             _admin_editing_draft_id.pop(ADMIN_ID, None)
+        if _admin_photo_replace_draft_id.get(ADMIN_ID) == draft_id:
+            _admin_photo_replace_draft_id.pop(ADMIN_ID, None)
         await callback.answer("Черновик удалён")
         try:
             await bot.delete_message(

@@ -1,13 +1,13 @@
 """Автоматический конвейер подготовки карточек велосипедов (OpenCycle -> Life Ride Life).
 
 Возможности:
-1. Анализ пересланного поста через Gemini API с Google Search grounding
-   (сверка ETT и геометрии по модели и году выпуска).
-2. Строгий расчёт цены (+15 000 р. к цене поставщика), определение статуса
-   наличия, валидация и генерация хэштегов под фильтры Mini App (export_posts.py).
-3. Генерация студийного фото велосипеда (Image-to-Image через Gemini Image API)
-   на тёмном матовом графитовом фоне #0E1012 с последующим наложением логотипа
-   images/logo_lrl.png средствами Pillow.
+1. Анализ пересланного поста через Gemini API (с определением геометрии, ETT,
+   модельного года/поколения и подробным описанием фреймсета).
+2. Строгий расчёт цены (+15 000 р. к цене поставщика), корректировка нижней границы
+   рекомендованного роста (+2–3 см), определение статуса наличия, валидация и
+   генерация хэштегов под фильтры Mini App (export_posts.py).
+3. Форматирование карточки под Telegram HTML (parse_mode="HTML") с выравниванием
+   звёзд состояния и кликабельными ссылками в подвале.
 4. Запуск GitHub Actions workflow (update.yml) для автообновления products.json.
 """
 
@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import html
 import io
 import json
 import logging
@@ -23,7 +24,6 @@ import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 from PIL import Image
@@ -33,8 +33,15 @@ logger = logging.getLogger(__name__)
 # --- Константы проекта ---
 
 PRICE_MARKUP_RUB = 15_000
+HEIGHT_MIN_OFFSET_CM = 3
 MAX_CAPTION_LENGTH = 1000
 TELEGRAM_CAPTION_HARD_LIMIT = 1024
+
+FOOTER_LINKS_PLAIN = "Помощник // Кемпы Abhaz Band"
+FOOTER_LINKS_HTML = (
+    '<a href="https://t.me/liferidelife_ai">Помощник</a> // '
+    '<a href="https://t.me/AbhazBand_bot">Кемпы Abhaz Band</a>'
+)
 
 DEFAULT_TEXT_MODELS = (
     "gemini-3.8-flash",
@@ -42,18 +49,9 @@ DEFAULT_TEXT_MODELS = (
     "gemini-3.5-flash-lite",
 )
 
-DEFAULT_IMAGE_MODELS = (
-    "gemini-2.5-flash-image",
-    "gemini-3.1-flash-image-preview",
-    "gemini-2.0-flash-exp-image-generation",
-)
-
 GITHUB_OWNER = os.getenv("GITHUB_OWNER", "jora71441-design")
 GITHUB_REPO = os.getenv("GITHUB_REPO", "LifeRideLife")
 GITHUB_WORKFLOW_FILE = os.getenv("GITHUB_WORKFLOW_FILE", "update.yml")
-
-REPO_ROOT = Path(__file__).resolve().parent
-DEFAULT_LOGO_PATH = REPO_ROOT / "images" / "logo_lrl.png"
 
 # Канонические статусы наличия (строго совпадают с фильтрами Mini App)
 AVAILABILITY_MAP: dict[str, tuple[str, str]] = {
@@ -206,10 +204,8 @@ class PreparedBikePost:
     """Результат работы конвейера OpenCycle."""
 
     caption: str
-    studio_photo_bytes: bytes
+    photo_bytes: bytes
     parsed_data: dict[str, Any]
-    image_warning: str | None = None
-    used_fallback_photo: bool = False
 
 
 def get_gemini_api_key() -> str:
@@ -233,15 +229,6 @@ def _get_text_models() -> list[str]:
     custom = os.getenv("GEMINI_TEXT_MODEL", "").strip()
     models = [custom] if custom else []
     for m in DEFAULT_TEXT_MODELS:
-        if m not in models:
-            models.append(m)
-    return models
-
-
-def _get_image_models() -> list[str]:
-    custom = os.getenv("GEMINI_IMAGE_MODEL", "").strip()
-    models = [custom] if custom else []
-    for m in DEFAULT_IMAGE_MODELS:
         if m not in models:
             models.append(m)
     return models
@@ -583,8 +570,109 @@ def _compress_info_text(info_text: str, max_len: int) -> str:
     return _truncate_clean(text, max_len).rstrip(".")
 
 
+def adjust_rider_height_range(
+    height_min: Any,
+    height_max: Any,
+    already_adjusted: bool = False,
+) -> tuple[int | None, int | None]:
+    """Прибавляет +3 см (или +2 см для узкого диапазона) к минимальной границе роста.
+
+    Например, для Giant M (171–181 см по таблице производителя) вернёт (174, 181).
+    """
+    def _to_int(val: Any) -> int | None:
+        if val is None or val == "":
+            return None
+        m = re.search(r"\d{3}", str(val))
+        return int(m.group(0)) if m else None
+
+    lo = _to_int(height_min)
+    hi = _to_int(height_max)
+    if lo is not None and hi is not None and lo > hi:
+        lo, hi = hi, lo
+    if already_adjusted or lo is None:
+        return lo, hi
+
+    if hi is not None:
+        span = hi - lo
+        if span >= 6:
+            lo += HEIGHT_MIN_OFFSET_CM  # +3 см (например 171–181 -> 174–181)
+        elif span >= 4:
+            lo += 2
+        elif span >= 3:
+            lo += 2
+    else:
+        lo += HEIGHT_MIN_OFFSET_CM
+    return lo, hi
+
+
+def _extract_year_from_text(text: str) -> str:
+    if not text:
+        return ""
+    m = re.search(r"\b(201[5-9]|202[0-7])\b", text)
+    return m.group(1) if m else ""
+
+
+def format_model_with_year(
+    brand: str,
+    model_name: str,
+    year: str = "",
+    generation: str = "",
+    source_text: str = "",
+) -> str:
+    """Формирует название модели с годом и поколением (например 'Giant Propel Advanced (2023)' или 'BMC Teammachine SLR (Gen 4, 2021)')."""
+    brand_clean = brand.strip()
+    model_clean = model_name.strip()
+    if brand_clean and model_clean and not model_clean.lower().startswith(brand_clean.lower()):
+        full_model = f"{brand_clean} {model_clean}"
+    else:
+        full_model = model_clean or brand_clean or "Уточняется"
+
+    # Определяем 4-значный год (с fallback на исходный текст поста)
+    year_match = re.search(r"\b(20\d{2})\b", str(year or ""))
+    year_clean = year_match.group(1) if year_match else _extract_year_from_text(source_text)
+
+    gen_clean = re.sub(r"[()]", "", str(generation or "")).strip()
+    if gen_clean and gen_clean.lower() in full_model.lower():
+        gen_clean = ""
+
+    # Если год уже присутствует в названии модели (например в скобках), не дублируем его
+    if year_clean and year_clean in full_model:
+        year_clean = ""
+
+    meta_parts: list[str] = []
+    if gen_clean:
+        meta_parts.append(gen_clean)
+    if year_clean:
+        meta_parts.append(year_clean)
+
+    if meta_parts:
+        return f"{full_model} ({', '.join(meta_parts)})"
+    return full_model
+
+
+def rendered_caption_length(html_caption: str) -> int:
+    """Возвращает длину видимого текста (без HTML-тегов), которую проверяет Telegram (лимит 1024)."""
+    without_tags = re.sub(r"<[^>]+>", "", html_caption)
+    return len(html.unescape(without_tags))
+
+
+def prepare_edited_caption_html(raw_text: str) -> str:
+    """Готовит вручную отредактированный админом текст под parse_mode='HTML'.
+
+    Если админ прислал обычный текст (без HTML-ссылок), безопасно экранирует спецсимволы
+    и восстанавливает кликабельные ссылки в подвале.
+    """
+    text = (raw_text or "").strip()
+    if "<a " in text and "</a>" in text:
+        return text
+    escaped = html.escape(text, quote=False)
+    if FOOTER_LINKS_PLAIN in escaped:
+        escaped = escaped.replace(FOOTER_LINKS_PLAIN, FOOTER_LINKS_HTML, 1)
+    return escaped
+
+
 def format_post_caption(data: dict[str, Any], source_text: str = "") -> str:
-    """Формирует текст поста строго по компактному шаблону (<= 1000 символов)."""
+    """Формирует HTML-текст поста (parse_mode='HTML') с видимой длиной <= 1000 символов."""
     availability_label, availability_tag = detect_availability_status(
         source_text, data.get("availability_status")
     )
@@ -596,24 +684,56 @@ def format_post_caption(data: dict[str, Any], source_text: str = "") -> str:
 
     price_str = format_rub_price(final_price_rub) if final_price_rub else "по запросу"
 
-    height_min = data.get("height_min")
-    height_max = data.get("height_max")
+    if data.get("height_adjusted") and data.get("height_min") is not None:
+        height_min, height_max = adjust_rider_height_range(
+            data.get("height_min"),
+            data.get("height_max"),
+            already_adjusted=True,
+        )
+    else:
+        raw_h_min = (
+            data.get("manufacturer_height_min")
+            if data.get("manufacturer_height_min") is not None
+            else data.get("height_min")
+        )
+        raw_h_max = (
+            data.get("manufacturer_height_max")
+            if data.get("manufacturer_height_max") is not None
+            else data.get("height_max")
+        )
+        height_min, height_max = adjust_rider_height_range(
+            raw_h_min,
+            raw_h_max,
+            already_adjusted=False,
+        )
     if height_min and height_max:
-        height_range_str = f"{int(height_min)}–{int(height_max)}"
+        height_range_str = f"{height_min}–{height_max}"
     elif height_min:
-        height_range_str = f"{int(height_min)}"
+        height_range_str = f"{height_min}"
     elif height_max:
-        height_range_str = f"{int(height_max)}"
+        height_range_str = f"{height_max}"
     else:
         height_range_str = "уточняйте"
 
     brand = (data.get("brand") or "").strip()
     model_name = (data.get("model") or "").strip()
     year = str(data.get("year") or "").strip()
+    generation = str(data.get("generation") or "").strip()
     bike_type_title = (data.get("bike_type_title") or "Шоссейный велосипед").strip()
 
-    # Заголовок: <Тип + Бренд на рост X–Y см> (защищаем от слова 'продан' в первых 40 символах)
+    # Заголовок: <Тип + Бренд на рост X–Y см> (всегда синхронизирован с скорректированным ростом)
     headline = (data.get("headline") or "").strip()
+    if headline and height_range_str != "уточняйте":
+        if re.search(r"\d{3}\s*[-–—]\s*\d{3}\s*см", headline, flags=re.IGNORECASE):
+            headline = re.sub(
+                r"\d{3}\s*[-–—]\s*\d{3}\s*см",
+                f"{height_range_str} см",
+                headline,
+                count=1,
+                flags=re.IGNORECASE,
+            )
+        elif "на рост" not in headline.lower():
+            headline = f"{headline} на рост {height_range_str} см"
     if not headline:
         brand_part = f" {brand}" if brand and brand.lower() not in bike_type_title.lower() else ""
         if height_range_str != "уточняйте":
@@ -623,13 +743,14 @@ def format_post_caption(data: dict[str, Any], source_text: str = "") -> str:
     headline = re.sub(r"\bпродан[аоы]?\b", "", headline, flags=re.IGNORECASE).strip()
     headline = re.sub(r"\s+", " ", headline)
 
-    # Модель + (Год) + Флаг
-    if brand and model_name and not model_name.lower().startswith(brand.lower()):
-        full_model = f"{brand} {model_name}"
-    else:
-        full_model = model_name or brand or "Уточняется"
-    if year and year not in full_model and re.fullmatch(r"20\d{2}", year):
-        full_model = f"{full_model} ({year})"
+    # Модель + (Поколение, Год) + Флаг
+    full_model = format_model_with_year(
+        brand=brand,
+        model_name=model_name,
+        year=year,
+        generation=generation,
+        source_text=source_text,
+    )
     flag = resolve_brand_flag(brand, data.get("country_flag"))
 
     # Размер рамы + ETT
@@ -646,13 +767,13 @@ def format_post_caption(data: dict[str, Any], source_text: str = "") -> str:
     weight_clean = re.sub(r"\s*кг\.?$", "", weight_raw, flags=re.IGNORECASE).strip()
     weight_str = f"~{weight_clean} кг" if weight_clean else "~уточняется"
 
-    # Состояние и звёзды
+    # Состояние и звёзды (выровнены в один вертикальный столбец через \u2002 / \u00A0)
     condition_label = (data.get("condition_label") or "отличное").strip().lower()
     stars_frame = _format_stars(data.get("stars_frame", 5))
     stars_drivetrain = _format_stars(data.get("stars_drivetrain", 5))
     stars_wheels = _format_stars(data.get("stars_wheels", 5))
 
-    # Комплектация
+    # Комплектация (фреймсет подробнее, без дублирования с инфоблоком)
     spec_frameset = _sanitize_for_catalog_parser(
         (data.get("spec_frameset") or "карбоновый фреймсет").rstrip(".; ")
     )
@@ -663,9 +784,9 @@ def format_post_caption(data: dict[str, Any], source_text: str = "") -> str:
         (data.get("spec_wheels") or "уточняется").rstrip(".; ")
     )
 
-    # Описание ℹ️
+    # Описание ℹ️: профиль задач и сценарий использования (без повторения навески)
     info_text = _sanitize_for_catalog_parser(
-        (data.get("info_summary") or "Сбалансированный байк для тренировок и быстрых выездов.").strip()
+        (data.get("info_summary") or "Сбалансированный байк для тренировок, объёмных выездов и быстрых стартов.").strip()
     ).rstrip(".🏁 ")
 
     # Хэштеги
@@ -683,64 +804,66 @@ def format_post_caption(data: dict[str, Any], source_text: str = "") -> str:
 
     height_display = f"{height_range_str}± см" if height_range_str != "уточняйте" else "уточняйте"
 
+    esc = lambda s: html.escape(s, quote=False)
+
     def _assemble(fs: str, gr: str, wh: str, info: str) -> str:
-        info_line = f"ℹ️ {info}. 🏁" if info else "ℹ️ Отличный вариант для тренировок и стартов. 🏁"
+        info_line = (
+            f"ℹ️ {esc(info)}. 🏁"
+            if info
+            else "ℹ️ Отличный вариант для тренировок и стартов. 🏁"
+        )
         return (
-            f"{headline}\n\n"
-            f"🔥 {availability_label}. Доставка по всей РФ.\n"
-            f"⚪ Модель: {full_model} {flag}\n"
-            f"🧍 На рост: {height_display};\n"
-            f"📏 Размер рамы: {size_line};\n"
-            f"⚖️ Вес: {weight_str};\n"
-            f"🔧 Состояние ({condition_label}):\n"
-            f"— рама: {stars_frame}\n"
-            f"— навеска: {stars_drivetrain}\n"
-            f"— колёса: {stars_wheels}\n"
-            f"💰 Цена: {price_str} р.\n"
+            f"{esc(headline)}\n\n"
+            f"🔥 {esc(availability_label)}. Доставка по всей РФ.\n"
+            f"⚪ Модель: {esc(full_model)} {esc(flag)}\n"
+            f"🧍 На рост: {esc(height_display)};\n"
+            f"📏 Размер рамы: {esc(size_line)};\n"
+            f"⚖️ Вес: {esc(weight_str)};\n"
+            f"🔧 Состояние ({esc(condition_label)}):\n"
+            f"— рама:\u2002\u2002\u00A0\u00A0{stars_frame}\n"
+            f"— навеска:\u00A0{stars_drivetrain}\n"
+            f"— колёса:\u2002\u00A0{stars_wheels}\n"
+            f"💰 Цена: {esc(price_str)} р.\n"
             f"🔗 Детали: фото по запросу\n\n"
             f"🎁 Именной сертификат с плюшками от Abhaz Band и партнёров.\n\n"
             f"⚙️ Комплектация:\n"
-            f"– фреймсет: {fs};\n"
-            f"– группа: {gr};\n"
-            f"– колёса: {wh}.\n\n"
+            f"– фреймсет: {esc(fs)};\n"
+            f"– группа: {esc(gr)};\n"
+            f"– колёса: {esc(wh)}.\n\n"
             f"{info_line}\n"
             f"———\n"
             f"🤝 Подбор велов и запчастей: @Piti4\n"
             f"➡️ Реализация ваших коней.\n"
-            f"📲 Помощник // Кемпы Abhaz Band\n\n"
-            f"{hashtags_line}"
+            f"📲 {FOOTER_LINKS_HTML}\n\n"
+            f"{esc(hashtags_line)}"
         )
 
     caption = _assemble(spec_frameset, spec_groupset, spec_wheels, info_text)
 
-    # Шаг 1 сжатия: автоматически сжимаем блок описания ℹ️ до лимита <= 1000
-    if len(caption) > MAX_CAPTION_LENGTH:
-        overflow = len(caption) - MAX_CAPTION_LENGTH
+    # Шаг 1 сжатия: автоматически сжимаем блок описания ℹ️ до видимого лимита <= 1000
+    if rendered_caption_length(caption) > MAX_CAPTION_LENGTH:
+        overflow = rendered_caption_length(caption) - MAX_CAPTION_LENGTH
         target_info_len = max(25, len(info_text) - overflow)
         compressed_info = _compress_info_text(info_text, target_info_len)
         caption = _assemble(spec_frameset, spec_groupset, spec_wheels, compressed_info)
 
-    # Шаг 2 сжатия (если комплектация оказалась слишком длинной): мягко подрезаем спеки
-    if len(caption) > MAX_CAPTION_LENGTH:
-        for spec_cap in (85, 65, 48, 35):
-            fs_s = _truncate_clean(spec_frameset, spec_cap)
-            gr_s = _truncate_clean(spec_groupset, spec_cap)
-            wh_s = _truncate_clean(spec_wheels, spec_cap)
+    # Шаг 2 сжатия (если комплектация оказалась слишком длинной): мягко подрезаем спеки, сохраняя подробный фреймсет
+    if rendered_caption_length(caption) > MAX_CAPTION_LENGTH:
+        for fs_cap, other_cap in ((130, 80), (105, 65), (85, 50), (65, 38)):
+            fs_s = _truncate_clean(spec_frameset, fs_cap)
+            gr_s = _truncate_clean(spec_groupset, other_cap)
+            wh_s = _truncate_clean(spec_wheels, other_cap)
             probe = _assemble(fs_s, gr_s, wh_s, "")
-            remaining_for_info = MAX_CAPTION_LENGTH - len(probe)
+            remaining_for_info = MAX_CAPTION_LENGTH - rendered_caption_length(probe)
             if remaining_for_info >= 20:
                 info_s = _compress_info_text(info_text, remaining_for_info)
                 caption = _assemble(fs_s, gr_s, wh_s, info_s)
-                if len(caption) <= MAX_CAPTION_LENGTH:
+                if rendered_caption_length(caption) <= MAX_CAPTION_LENGTH:
                     break
             else:
                 caption = _assemble(fs_s, gr_s, wh_s, "")
-                if len(caption) <= MAX_CAPTION_LENGTH:
+                if rendered_caption_length(caption) <= MAX_CAPTION_LENGTH:
                     break
-
-    # Абсолютный предохранитель (на случай экстремально длинного заголовка/модели)
-    if len(caption) > MAX_CAPTION_LENGTH:
-        caption = caption[: MAX_CAPTION_LENGTH - 1].rstrip() + "…"
 
     return caption
 
@@ -994,44 +1117,49 @@ def _prepare_jpeg_for_api(image_bytes: bytes, max_side: int = 1600) -> bytes:
 def _build_analysis_prompt(source_text: str, use_google_search: bool = False) -> str:
     geo_instruction = (
         "Используй Google Search grounding, чтобы сверить точную геометрию "
-        "(ETT / Effective Top Tube в см, рекомендуемый рост райдера в см) и реальный вес для указанной модели, года и размера рамы."
+        "(ETT / Effective Top Tube в см, официальный рекомендованный производителем рост райдера в см), "
+        "модельный год/поколение и реальный вес для указанной модели и размера рамы."
         if use_google_search
-        else "Определи точную геометрию (ETT / Effective Top Tube в см, рекомендуемый рост райдера в см) "
-        "и реальный вес по заводской таблице геометрии для указанной модели, года и размера рамы."
+        else "Определи точную геометрию (ETT / Effective Top Tube в см, официальный рекомендованный производителем рост райдера в см), "
+        "модельный год/поколение и реальный вес по заводской таблице геометрии для указанной модели и размера рамы."
     )
     return (
         "Ты — велоэксперт и редактор каталога Life Ride Life.\n"
         f"Проанализируй текст и фото пересланного поста о велосипеде. {geo_instruction}\n\n"
         "Верни ТОЛЬКО валидный JSON-объект без лишних пояснений со следующими полями:\n"
         "{\n"
-        '  "bike_type_title": "Карбоновый шоссер / Карбоновый эндуранс / Карбоновый гравел / Аэрошоссер / Алюминиевый гравел и т.п.",\n'
+        '  "bike_type_title": "Карбоновый шоссер / Карбоновый аэрошоссер / Карбоновый эндуранс / Карбоновый гравел / Алюминиевый гравел и т.п.",\n'
         '  "headline": "Короткий заголовок формата: <Тип + Бренд на рост X–Y см> (без слова продан)",\n'
-        '  "brand": "Бренд латиницей (например Specialized, Canyon, Giant, Pinarello, Scott, Trek, Merida)",\n'
-        '  "model": "Точное название модели без бренда (например Tarmac SL7 Comp, Ultimate CF SL 8)",\n'
-        '  "year": "Год выпуска 4 цифры или пустая строка если неизвестен",\n'
+        '  "brand": "Бренд латиницей (например Giant, BMC, Specialized, Canyon, Pinarello, Scott, Trek, Merida)",\n'
+        '  "model": "Точное название модели без бренда, без поколения в скобках и без года (например Propel Advanced, Teammachine SLR, Tarmac SL7 Comp)",\n'
+        '  "generation": "Поколение, если уместно и его нет в поле model (например Gen 4, Gen 3), иначе пустая строка",\n'
+        '  "year": "ОБЯЗАТЕЛЬНО 4-значный модельный год (например 2023 или 2021 — определи по тексту, расцветке рамы и поколению навески на фото)",\n'
         '  "country_flag": "Эмодзи-флаг страны бренда (например 🇺🇸, 🇩🇪, 🇮🇹, 🇹🇼, 🇨🇭)",\n'
         '  "availability_status": "in_stock | on_order | buyout (строго по исходному посту!)",\n'
         '  "supplier_price_rub": 185000,\n'
         '  "frame_size": "Размер рамы (например 54, M, M/L, 56)",\n'
         '  "ett_cm": "54,5",\n'
-        '  "height_min": 173,\n'
-        '  "height_max": 181,\n'
+        '  "manufacturer_height_min": 171,\n'
+        '  "manufacturer_height_max": 181,\n'
         '  "weight_kg": "8,1",\n'
         '  "condition_label": "новое / отличное / очень хорошее / хорошее",\n'
         '  "stars_frame": 5,\n'
         '  "stars_drivetrain": 5,\n'
         '  "stars_wheels": 5,\n'
-        '  "spec_frameset": "Кратко фреймсет (до 70 символов, без точки в конце)",\n'
-        '  "spec_groupset": "Кратко группа и тормоза (до 70 символов, без точки в конце)",\n'
-        '  "spec_wheels": "Кратко колёса (до 70 символов, без точки в конце)",\n'
-        '  "info_summary": "1–2 ёмких предложения о байке на русском (до 180 символов, без слов отзыв/гайд, без хэштегов)",\n'
-        '  "bike_classes": ["шоссер", "эндуранс"],\n'
+        '  "spec_frameset": "Подробно о фреймсете (до 125 символов, без точки в конце): тип рамы, марка/класс карбона, ключевые технологии, интеграция проводки/кокпита или демпфирование",\n'
+        '  "spec_groupset": "Кратко группа, число скоростей и тормоза (до 75 символов, без точки в конце)",\n'
+        '  "spec_wheels": "Кратко колёса/обода и покрышки (до 75 символов, без точки в конце)",\n'
+        '  "info_summary": "1–2 ёмких предложения о профиле задач и сценарии использования — для кого этот велосипед и где он лучше всего раскрывается (например: Быстрый аэрошоссейник на высокопрофильных колёсах для тех, кому нужна стабильная скорость и накат на равнинах). БЕЗ повторного перечисления навески, модели группы и марки карбона!",\n'
+        '  "bike_classes": ["шоссер", "аэрошоссер"],\n'
         '  "is_electronic": false\n'
         "}\n\n"
         "Важные правила:\n"
         "- supplier_price_rub — цена ИСХОДНОГО поста в рублях (целое число, БЕЗ добавления 15 000 — наценку прибавит код).\n"
+        "- manufacturer_height_min / manufacturer_height_max — официальный диапазон роста производителя (поправку +2–3 см к нижней границе код прибавит сам).\n"
+        "- year — всегда старайся определить реальный модельный год (4 цифры) и поколение (generation), если у линейки есть поколения.\n"
+        "- НЕ дублируй информацию между «Комплектацией» и «info_summary»: в spec_frameset раскрой технологии рамы и карбона, а в info_summary — только сценарий катания, характер байка и для кого он.\n"
         "- bike_classes — только из списка: гравел, гоночныйэндуранс, эндуранс, шоссер, кроссач, аэрошоссер.\n"
-        "- Пиши компактно, чтобы вся итоговая карточка уверенно укладывалась до 1000 символов.\n\n"
+        "- В info_summary запрещены слова «отзыв»/«гайд» и хэштеги. Вся карточка должна уверенно укладываться до 1000 видимых символов.\n\n"
         f"ИСХОДНЫЙ ПОСТ:\n{source_text or '(текст отсутствует, определи по фото)'}"
     )
 
@@ -1130,6 +1258,22 @@ def analyze_post_with_gemini(
     parsed["supplier_price_rub"] = supplier_price
     parsed["final_price_rub"] = apply_markup(supplier_price) if supplier_price else None
 
+    # Детерминированная корректировка минимального роста (+2–3 см к рекомендации производителя)
+    raw_h_min = (
+        parsed.get("manufacturer_height_min")
+        if parsed.get("manufacturer_height_min") is not None
+        else parsed.get("height_min")
+    )
+    raw_h_max = (
+        parsed.get("manufacturer_height_max")
+        if parsed.get("manufacturer_height_max") is not None
+        else parsed.get("height_max")
+    )
+    adj_min, adj_max = adjust_rider_height_range(raw_h_min, raw_h_max, already_adjusted=False)
+    parsed["height_min"] = adj_min
+    parsed["height_max"] = adj_max
+    parsed["height_adjusted"] = True
+
     # Детерминированная сверка статуса наличия
     avail_label, avail_tag = detect_availability_status(
         source_text, parsed.get("availability_status")
@@ -1140,174 +1284,23 @@ def analyze_post_with_gemini(
     return parsed
 
 
-# --- Генерация студийного фото (Gemini Image API + Pillow watermark) ---
-
-
-STUDIO_PHOTO_PROMPT = (
-    "Edit this photograph of a bicycle into a clean, ultra-sharp commercial studio product shot. "
-    "Place the EXACT bicycle from the input image onto a seamless dark matte graphite studio background "
-    "and matte floor (hex color #0E1012). "
-    "Use soft diffused overhead and side studio lighting with a subtle rim highlight along the frame tubes, "
-    "and cast a realistic soft contact shadow under both tires on the dark matte studio floor. "
-    "STRICTLY preserve every single detail of the original bicycle: exact frame geometry, proportions, "
-    "paint color and finish, all decals and brand lettering on the frame and wheel rims, drivetrain, "
-    "crankset, derailleurs, brake calipers, rotors, saddle, handlebars, bar tape, stem, cables, "
-    "spokes, wheel profile, and tires with zero distortion or invented parts. "
-    "Completely remove the original background, hands, stands, walls, furniture, outdoor clutter, "
-    "and any existing watermarks. "
-    "Center the full bicycle cleanly in side profile with balanced breathing room around both wheels. "
-    "CRITICAL: Do NOT generate or add any text, letters, logos, badges, borders, or watermarks anywhere in the image."
-)
-
-
-def apply_logo_watermark(
-    image_bytes: bytes,
-    logo_path: str | Path = DEFAULT_LOGO_PATH,
-    width_ratio: float = 0.13,
-    margin_ratio: float = 0.03,
-    opacity: float = 0.42,
-) -> bytes:
-    """Накладывает прозрачный логотип logo_lrl.png в правый нижний угол фото."""
-    with Image.open(io.BytesIO(image_bytes)) as base_img:
-        base = base_img.convert("RGBA")
-
-    logo_file = Path(logo_path)
-    if not logo_file.exists():
-        logger.warning("Логотип не найден по пути %s — возвращаю фото без наложения", logo_file)
-        out_buf = io.BytesIO()
-        base.convert("RGB").save(out_buf, format="JPEG", quality=92, optimize=True)
-        return out_buf.getvalue()
-
-    with Image.open(logo_file) as logo_img:
-        logo = logo_img.convert("RGBA")
-
-    bw, bh = base.size
-    target_w = max(24, int(round(bw * width_ratio)))
-    aspect = logo.height / max(1, logo.width)
-    target_h = max(16, int(round(target_w * aspect)))
-    logo_resized = logo.resize((target_w, target_h), Image.Resampling.LANCZOS)
-
-    # Применяем прозрачность (по умолчанию 42%, диапазон 40–45%)
-    r, g, b, a = logo_resized.split()
-    a = a.point(lambda px: int(round(px * opacity)))
-    logo_faded = Image.merge("RGBA", (r, g, b, a))
-
-    margin_x = max(8, int(round(bw * margin_ratio)))
-    margin_y = max(8, int(round(bh * margin_ratio)))
-    pos_x = max(0, bw - target_w - margin_x)
-    pos_y = max(0, bh - target_h - margin_y)
-
-    overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
-    overlay.paste(logo_faded, (pos_x, pos_y), logo_faded)
-    composited = Image.alpha_composite(base, overlay).convert("RGB")
-
-    out_buf = io.BytesIO()
-    composited.save(out_buf, format="JPEG", quality=92, subsampling=0, optimize=True)
-    return out_buf.getvalue()
-
-
-def generate_studio_photo_raw(source_image_bytes: bytes) -> bytes:
-    """Генерирует студийное фото велосипеда (Image-to-Image) через Gemini Image API."""
-    prepared = _prepare_jpeg_for_api(source_image_bytes, max_side=1600)
-    payload: dict[str, Any] = {
-        "contents": [
-            {
-                "role": "user",
-                "parts": [
-                    {
-                        "inlineData": {
-                            "mimeType": "image/jpeg",
-                            "data": base64.b64encode(prepared).decode("ascii"),
-                        }
-                    },
-                    {"text": STUDIO_PHOTO_PROMPT},
-                ],
-            }
-        ],
-        "generationConfig": {
-            "responseModalities": ["IMAGE", "TEXT"],
-        },
-    }
-
-    models = _get_image_models()
-    attempt_errors: list[str] = []
-    for idx, model in enumerate(models, start=1):
-        try:
-            resp = _post_gemini_json(model, payload, timeout=120)
-            for cand in resp.get("candidates", []):
-                for part in cand.get("content", {}).get("parts", []):
-                    inline = part.get("inlineData") or part.get("inline_data")
-                    if inline and inline.get("data"):
-                        mime = inline.get("mimeType") or inline.get("mime_type") or ""
-                        if not mime or mime.startswith("image/"):
-                            return base64.b64decode(inline["data"])
-            attempt_errors.append(f"{idx}) {model}: модель не вернула изображение в ответе")
-        except Exception as e:
-            logger.warning("Gemini image model %s failed: %s", model, e)
-            attempt_errors.append(f"{idx}) {model}: {e}")
-
-    details = "\n".join(attempt_errors) if attempt_errors else "неизвестная ошибка"
-    raise RuntimeError(f"Не удалось сгенерировать студийное фото через Gemini:\n{details}")
-
-
-def generate_studio_photo(
-    source_image_bytes: bytes,
-    logo_path: str | Path = DEFAULT_LOGO_PATH,
-) -> bytes:
-    """Полный цикл: Image-to-Image студия #0E1012 + наложение логотипа Pillow."""
-    raw_studio = generate_studio_photo_raw(source_image_bytes)
-    return apply_logo_watermark(raw_studio, logo_path=logo_path)
-
-
-def generate_studio_photo_with_fallback(
-    source_image_bytes: bytes,
-    logo_path: str | Path = DEFAULT_LOGO_PATH,
-) -> tuple[bytes, str | None]:
-    """Генерирует студийное фото с логотипом; при 429 или любой ошибке ИИ накладывает logo_lrl.png на исходник."""
-    try:
-        raw_studio = generate_studio_photo_raw(source_image_bytes)
-        return apply_logo_watermark(raw_studio, logo_path=logo_path), None
-    except Exception as e:
-        logger.warning(
-            "Gemini Image API не ответил (%s) — накладываю logo_lrl.png на исходное фото",
-            e,
-        )
-        fallback_bytes = apply_logo_watermark(source_image_bytes, logo_path=logo_path)
-        return fallback_bytes, str(e)
-
-
-# --- Асинхронная обёртка всего конвейера ---
-
-
-async def generate_studio_photo_async(
-    source_image_bytes: bytes,
-    logo_path: str | Path = DEFAULT_LOGO_PATH,
-) -> bytes:
-    return await asyncio.to_thread(generate_studio_photo, source_image_bytes, logo_path)
+# --- Асинхронная обёртка конвейера (без ИИ-генерации фото и без наложения logo_lrl.png) ---
 
 
 async def prepare_opencycle_post(
     source_text: str,
     source_image_bytes: bytes,
-    logo_path: str | Path = DEFAULT_LOGO_PATH,
 ) -> PreparedBikePost:
-    """Анализирует пост и готовит фото (при сбое/429 ИИ-фото не роняет карточку, а берёт исходник + logo_lrl.png)."""
-    # Сначала текст, чтобы на Free tier генерация фото не съедала RPM-квоту текстового запроса
+    """Анализирует пост через Gemini и возвращает готовый HTML-текст с исходным фото как есть."""
     parsed_result = await asyncio.to_thread(
         analyze_post_with_gemini, source_text, source_image_bytes
     )
     caption = format_post_caption(parsed_result, source_text=source_text)
 
-    studio_bytes, image_warning = await asyncio.to_thread(
-        generate_studio_photo_with_fallback, source_image_bytes, logo_path
-    )
-
     return PreparedBikePost(
         caption=caption,
-        studio_photo_bytes=studio_bytes,
+        photo_bytes=source_image_bytes,
         parsed_data=parsed_result,
-        image_warning=image_warning,
-        used_fallback_photo=bool(image_warning),
     )
 
 
