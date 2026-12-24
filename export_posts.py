@@ -19,7 +19,7 @@ def extract_price(text):
     clean_t = re.sub(r"#[a-zA-Z0-9_а-яА-ЯёЁ]+", "", text)
 
     price_line_match = re.search(
-        r"(?:💰|Цена:?)\s*([\d\s\.]+\s*(?:₽|€|\$|руб|рублей|k|к)?)",
+        r"(?:💰\s*(?:Цена:?)?|Цена:?)\s*(?:\d[\d\s\.]*\s*(?:₽|€|\$|рублей|руб\.?|р\.?)\s+)?(\d[\d\s\.]*\s*(?:₽|€|\$|рублей|руб\.?|р\.?|k|к)?)",
         clean_t,
         re.IGNORECASE,
     )
@@ -27,9 +27,13 @@ def extract_price(text):
         found_price = price_line_match.group(1).strip()
         if re.search(r"\d", found_price):
             found_price = re.sub(r"(\d)\.(\d{3})", r"\1 \2", found_price)
+            found_price = re.sub(
+                r"\s*(?:рублей|руб\.?|р\.?)$", " ₽", found_price, flags=re.IGNORECASE
+            )
+            found_price = re.sub(r"(\d)\s*(₽|€|\$)", r"\1 \2", found_price)
             if not re.search(r"(₽|€|\$|руб|k|к)", found_price, re.IGNORECASE):
                 found_price += " ₽"
-            return found_price
+            return re.sub(r"\s+", " ", found_price).strip()
 
     price_match = re.search(
         r"(\d[\d\s\.]*)\s*(₽|€|\$|руб|рублей)", clean_t, re.IGNORECASE
