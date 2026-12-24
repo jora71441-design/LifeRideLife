@@ -37,8 +37,9 @@ MAX_CAPTION_LENGTH = 1000
 TELEGRAM_CAPTION_HARD_LIMIT = 1024
 
 DEFAULT_TEXT_MODELS = (
-    "gemini-2.5-flash",
-    "gemini-2.5-pro",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
 )
 
 DEFAULT_IMAGE_MODELS = (
@@ -788,6 +789,32 @@ def _build_gemini_endpoint_urls(model: str) -> list[str]:
     ]
 
 
+def _extract_gemini_error_summary(raw_body: str) -> str:
+    """Извлекает компактное описание ошибки из JSON-ответа Gemini API."""
+    text = (raw_body or "").strip()
+    try:
+        parsed = json.loads(text)
+        err = parsed.get("error") if isinstance(parsed, dict) else None
+        if isinstance(err, dict):
+            status = err.get("status", "")
+            msg = (err.get("message") or "").strip()
+            if status and msg:
+                return f"{status}: {msg}"[:240]
+            if msg:
+                return msg[:240]
+    except Exception:
+        pass
+    return re.sub(r"\s+", " ", text)[:240]
+
+
+def _endpoint_label(url: str) -> str:
+    if "aiplatform.googleapis.com" in url:
+        return "vertex-express"
+    if "generativelanguage.googleapis.com" in url:
+        return "ai-studio"
+    return "custom"
+
+
 def _post_gemini_json(model: str, payload: dict[str, Any], timeout: int = 90) -> dict[str, Any]:
     api_key = get_gemini_api_key()
     if not api_key:
@@ -795,9 +822,10 @@ def _post_gemini_json(model: str, payload: dict[str, Any], timeout: int = 90) ->
 
     body = json.dumps(payload).encode("utf-8")
     urls = _build_gemini_endpoint_urls(model)
-    last_error: Exception | None = None
+    endpoint_errors: list[str] = []
 
     for idx, url in enumerate(urls):
+        surface = _endpoint_label(url)
         req = urllib.request.Request(
             url,
             data=body,
@@ -812,17 +840,18 @@ def _post_gemini_json(model: str, payload: dict[str, Any], timeout: int = 90) ->
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
-            err_text = e.read().decode("utf-8", errors="ignore")
-            last_error = RuntimeError(f"Gemini HTTP {e.code} ({model}): {err_text[:300]}")
+            err_text = _extract_gemini_error_summary(e.read().decode("utf-8", errors="ignore"))
+            endpoint_errors.append(f"{surface} HTTP {e.code}: {err_text}")
             # Если ключ AQ.* привязан к другой поверхности (AI Studio vs Vertex Express),
             # пробуем резервный endpoint при 401/403
             if e.code in (401, 403) and idx + 1 < len(urls):
                 continue
-            raise last_error from e
+            raise RuntimeError(" | ".join(endpoint_errors)) from e
         except Exception as e:
-            raise RuntimeError(f"Ошибка сети Gemini ({model}): {e}") from e
+            endpoint_errors.append(f"{surface} network error: {e}")
+            raise RuntimeError(" | ".join(endpoint_errors)) from e
 
-    raise last_error or RuntimeError(f"Не удалось выполнить запрос Gemini ({model}).")
+    raise RuntimeError(" | ".join(endpoint_errors) or f"Не удалось выполнить запрос ({model}).")
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
@@ -909,29 +938,30 @@ def analyze_post_with_gemini(
 
     payload: dict[str, Any] = {
         "contents": [{"role": "user", "parts": parts}],
-        "tools": [{"google_search": {}}],
-        "generationConfig": {
-            "temperature": 0.2,
-        },
+        "tools": [{"googleSearch": {}}],
     }
 
-    last_error: Exception | None = None
+    models = _get_text_models()
+    attempt_errors: list[str] = []
     response_json: dict[str, Any] | None = None
-    for model in _get_text_models():
+    for idx, model in enumerate(models, start=1):
         try:
             response_json = _post_gemini_json(model, payload, timeout=90)
             break
         except Exception as e:
             logger.warning("Gemini text model %s failed: %s", model, e)
-            last_error = e
+            attempt_errors.append(f"{idx}) {model}: {e}")
 
     if response_json is None:
-        raise RuntimeError(f"Не удалось выполнить анализ через Gemini: {last_error}")
+        details = "\n".join(attempt_errors) if attempt_errors else "неизвестная ошибка"
+        raise RuntimeError(f"Не удалось выполнить анализ через Gemini:\n{details}")
 
     candidates = response_json.get("candidates") or []
     text_chunks: list[str] = []
     if candidates:
         for part in candidates[0].get("content", {}).get("parts", []):
+            if part.get("thought"):
+                continue
             if "text" in part:
                 text_chunks.append(part["text"])
 
@@ -1052,8 +1082,9 @@ def generate_studio_photo_raw(source_image_bytes: bytes) -> bytes:
         },
     }
 
-    last_error: Exception | None = None
-    for model in _get_image_models():
+    models = _get_image_models()
+    attempt_errors: list[str] = []
+    for idx, model in enumerate(models, start=1):
         try:
             resp = _post_gemini_json(model, payload, timeout=120)
             for cand in resp.get("candidates", []):
@@ -1063,12 +1094,13 @@ def generate_studio_photo_raw(source_image_bytes: bytes) -> bytes:
                         mime = inline.get("mimeType") or inline.get("mime_type") or ""
                         if not mime or mime.startswith("image/"):
                             return base64.b64decode(inline["data"])
-            last_error = RuntimeError(f"Модель {model} не вернула изображение в ответе.")
+            attempt_errors.append(f"{idx}) {model}: модель не вернула изображение в ответе")
         except Exception as e:
             logger.warning("Gemini image model %s failed: %s", model, e)
-            last_error = e
+            attempt_errors.append(f"{idx}) {model}: {e}")
 
-    raise RuntimeError(f"Не удалось сгенерировать студийное фото через Gemini: {last_error}")
+    details = "\n".join(attempt_errors) if attempt_errors else "неизвестная ошибка"
+    raise RuntimeError(f"Не удалось сгенерировать студийное фото через Gemini:\n{details}")
 
 
 def generate_studio_photo(
