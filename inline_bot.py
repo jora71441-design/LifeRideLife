@@ -256,10 +256,11 @@ async def _run_opencycle_pipeline(
         if prepared.image_warning:
             await bot.send_message(
                 chat_id=chat_id,
+                reply_to_message_id=preview_msg.message_id,
                 text=(
-                    "⚠️ Студийный рендер временно не ответил — на превью исходное фото с логотипом Life Ride Life. "
-                    "Нажми «🔄 Перегенерить фото», чтобы повторить генерацию.\n"
-                    f"<code>{html.escape(prepared.image_warning[:3000])}</code>"
+                    "⚠️ ИИ-фото студии не сгенерировано — на превью исходное фото из поста с логотипом Life Ride Life. "
+                    "Можно опубликовать так или нажать «🔄 Перегенерить фото».\n"
+                    f"Причина:\n<code>{html.escape(prepared.image_warning[:3000])}</code>"
                 ),
                 parse_mode="HTML",
             )

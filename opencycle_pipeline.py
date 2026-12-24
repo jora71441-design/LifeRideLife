@@ -209,10 +209,24 @@ class PreparedBikePost:
     studio_photo_bytes: bytes
     parsed_data: dict[str, Any]
     image_warning: str | None = None
+    used_fallback_photo: bool = False
 
 
 def get_gemini_api_key() -> str:
     return os.getenv("GEMINI_API_KEY", "").strip()
+
+
+def is_google_search_enabled() -> bool:
+    """Google Search grounding отключён по умолчанию (на Free tier даёт 429 RESOURCE_EXHAUSTED).
+
+    При необходимости включается через GEMINI_USE_GOOGLE_SEARCH=1 (с авто-fallback без tools при 429).
+    """
+    return os.getenv("GEMINI_USE_GOOGLE_SEARCH", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
 
 
 def _get_text_models() -> list[str]:
@@ -789,22 +803,117 @@ def _build_gemini_endpoint_urls(model: str) -> list[str]:
     ]
 
 
-def _extract_gemini_error_summary(raw_body: str) -> str:
-    """Извлекает компактное описание ошибки из JSON-ответа Gemini API."""
+def _strip_google_help_urls(msg: str) -> str:
+    """Убирает шаблонные ссылки на документацию Google из текста ошибки, чтобы не обрезать суть."""
+    cleaned = re.sub(
+        r"(?:For more information on this error,\s*head to:|To monitor your current usage,\s*head to:)\s*https?://\S+",
+        "",
+        msg,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"https?://\S+", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .;\n\t")
+    return cleaned
+
+
+def _extract_gemini_error_summary(raw_body: str, http_code: int | None = None) -> str:
+    """Извлекает компактное описание ошибки из JSON-ответа Gemini API.
+
+    При 429 RESOURCE_EXHAUSTED извлекает точную метрику (quotaMetric), limit/quotaValue,
+    quotaId и retryDelay из JSON-деталей и текста ответа без обрезки шаблонными ссылками.
+    """
     text = (raw_body or "").strip()
     try:
         parsed = json.loads(text)
         err = parsed.get("error") if isinstance(parsed, dict) else None
         if isinstance(err, dict):
-            status = err.get("status", "")
+            status = (err.get("status") or "").strip()
             msg = (err.get("message") or "").strip()
-            if status and msg:
-                return f"{status}: {msg}"[:240]
-            if msg:
-                return msg[:240]
+            details = err.get("details") if isinstance(err.get("details"), list) else []
+
+            # Собираем лимиты из текста message (Google часто указывает 'limit: 0' только в message)
+            msg_limits_by_metric: dict[str, str] = {}
+            msg_quota_entries: list[str] = []
+            for m in re.finditer(
+                r"Quota exceeded for metric:\s*([^,\n]+?)(?:,\s*limit:\s*([^,\n]+?))?(?:,\s*model:\s*([^\n]+?))?(?:\n|$)",
+                msg,
+                flags=re.IGNORECASE,
+            ):
+                metric_name = m.group(1).strip()
+                limit_val = (m.group(2) or "").strip()
+                model_name = (m.group(3) or "").strip()
+                if metric_name and limit_val:
+                    msg_limits_by_metric[metric_name] = limit_val
+                parts_m = [f"metric={metric_name}"]
+                if limit_val:
+                    parts_m.append(f"limit={limit_val}")
+                if model_name:
+                    parts_m.append(f"model={model_name}")
+                msg_quota_entries.append(", ".join(parts_m))
+
+            retry_delay = ""
+            detail_quota_entries: list[str] = []
+            for item in details:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("retryDelay"):
+                    retry_delay = str(item["retryDelay"]).strip()
+                violations = item.get("violations")
+                if isinstance(violations, list):
+                    for v in violations:
+                        if not isinstance(v, dict):
+                            continue
+                        metric_name = str(v.get("quotaMetric") or "").strip()
+                        quota_val = v.get("quotaValue")
+                        limit_str = (
+                            str(quota_val).strip()
+                            if quota_val is not None and str(quota_val).strip() != ""
+                            else msg_limits_by_metric.get(metric_name, "")
+                        )
+                        quota_id = str(v.get("quotaId") or "").strip()
+                        dims = v.get("quotaDimensions") if isinstance(v.get("quotaDimensions"), dict) else {}
+                        dim_model = str(dims.get("model") or "").strip()
+
+                        v_parts: list[str] = []
+                        if metric_name:
+                            v_parts.append(f"metric={metric_name}")
+                        if limit_str != "":
+                            v_parts.append(f"limit={limit_str}")
+                        if quota_id:
+                            v_parts.append(f"quotaId={quota_id}")
+                        if dim_model:
+                            v_parts.append(f"model={dim_model}")
+                        if v_parts:
+                            detail_quota_entries.append(", ".join(v_parts))
+
+            if not retry_delay:
+                retry_m = re.search(r"retry\s+in\s+([\d\.]+[a-zA-Z]+)", msg, flags=re.IGNORECASE)
+                if retry_m:
+                    retry_delay = retry_m.group(1).strip()
+
+            quota_entries = detail_quota_entries or msg_quota_entries
+            if http_code == 429 or status == "RESOURCE_EXHAUSTED" or quota_entries:
+                head = status or "RESOURCE_EXHAUSTED"
+                if quota_entries:
+                    joined = "; ".join(quota_entries)
+                    if retry_delay:
+                        joined = f"{joined}; retry={retry_delay}"
+                    return f"{head}: {joined}"
+                cleaned_msg = _strip_google_help_urls(msg)
+                if retry_delay and retry_delay not in cleaned_msg:
+                    cleaned_msg = f"{cleaned_msg}; retry={retry_delay}"
+                return f"{head}: {cleaned_msg}"[:500]
+
+            cleaned_msg = _strip_google_help_urls(msg)
+            if status and cleaned_msg:
+                return f"{status}: {cleaned_msg}"[:350]
+            if cleaned_msg:
+                return cleaned_msg[:350]
+            if status:
+                return status
     except Exception:
         pass
-    return re.sub(r"\s+", " ", text)[:240]
+    return _strip_google_help_urls(re.sub(r"\s+", " ", text))[:350]
 
 
 def _endpoint_label(url: str) -> str:
@@ -840,7 +949,10 @@ def _post_gemini_json(model: str, payload: dict[str, Any], timeout: int = 90) ->
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
-            err_text = _extract_gemini_error_summary(e.read().decode("utf-8", errors="ignore"))
+            err_text = _extract_gemini_error_summary(
+                e.read().decode("utf-8", errors="ignore"),
+                http_code=e.code,
+            )
             endpoint_errors.append(f"{surface} HTTP {e.code}: {err_text}")
             # Если ключ AQ.* привязан к другой поверхности (AI Studio vs Vertex Express),
             # пробуем резервный endpoint при 401/403
@@ -879,12 +991,17 @@ def _prepare_jpeg_for_api(image_bytes: bytes, max_side: int = 1600) -> bytes:
         return buf.getvalue()
 
 
-def _build_analysis_prompt(source_text: str) -> str:
+def _build_analysis_prompt(source_text: str, use_google_search: bool = False) -> str:
+    geo_instruction = (
+        "Используй Google Search grounding, чтобы сверить точную геометрию "
+        "(ETT / Effective Top Tube в см, рекомендуемый рост райдера в см) и реальный вес для указанной модели, года и размера рамы."
+        if use_google_search
+        else "Определи точную геометрию (ETT / Effective Top Tube в см, рекомендуемый рост райдера в см) "
+        "и реальный вес по заводской таблице геометрии для указанной модели, года и размера рамы."
+    )
     return (
         "Ты — велоэксперт и редактор каталога Life Ride Life.\n"
-        "Проанализируй текст и фото пересланного поста о велосипеде. "
-        "ОБЯЗАТЕЛЬНО используй Google Search grounding, чтобы сверить точную геометрию "
-        "(ETT / Effective Top Tube в см, рекомендуемый рост райдера в см) и реальный вес для указанной модели, года и размера рамы.\n\n"
+        f"Проанализируй текст и фото пересланного поста о велосипеде. {geo_instruction}\n\n"
         "Верни ТОЛЬКО валидный JSON-объект без лишних пояснений со следующими полями:\n"
         "{\n"
         '  "bike_type_title": "Карбоновый шоссер / Карбоновый эндуранс / Карбоновый гравел / Аэрошоссер / Алюминиевый гравел и т.п.",\n'
@@ -919,38 +1036,68 @@ def _build_analysis_prompt(source_text: str) -> str:
     )
 
 
+def _is_quota_or_tool_error(exc: Exception) -> bool:
+    msg = str(exc)
+    return any(
+        marker in msg
+        for marker in ("HTTP 429", "RESOURCE_EXHAUSTED", "googleSearch", "google_search", "tools")
+    )
+
+
 def analyze_post_with_gemini(
     source_text: str,
     photo_bytes: bytes | None = None,
 ) -> dict[str, Any]:
-    """Анализирует пост через Gemini API с Google Search grounding."""
-    parts: list[dict[str, Any]] = [{"text": _build_analysis_prompt(source_text)}]
+    """Анализирует пост через Gemini API (без googleSearch по умолчанию; при включении — fallback без tools на 429)."""
+    use_search = is_google_search_enabled()
+    image_part: dict[str, Any] | None = None
     if photo_bytes:
         prepared = _prepare_jpeg_for_api(photo_bytes, max_side=1280)
-        parts.append(
-            {
-                "inlineData": {
-                    "mimeType": "image/jpeg",
-                    "data": base64.b64encode(prepared).decode("ascii"),
-                }
+        image_part = {
+            "inlineData": {
+                "mimeType": "image/jpeg",
+                "data": base64.b64encode(prepared).decode("ascii"),
             }
-        )
+        }
 
-    payload: dict[str, Any] = {
-        "contents": [{"role": "user", "parts": parts}],
-        "tools": [{"googleSearch": {}}],
-    }
+    def _make_payload(with_search: bool) -> dict[str, Any]:
+        parts: list[dict[str, Any]] = [
+            {"text": _build_analysis_prompt(source_text, use_google_search=with_search)}
+        ]
+        if image_part is not None:
+            parts.append(image_part)
+        body: dict[str, Any] = {"contents": [{"role": "user", "parts": parts}]}
+        if with_search:
+            body["tools"] = [{"googleSearch": {}}]
+        return body
+
+    payload_no_tools = _make_payload(with_search=False)
+    payload_with_search = _make_payload(with_search=True) if use_search else None
 
     models = _get_text_models()
     attempt_errors: list[str] = []
     response_json: dict[str, Any] | None = None
-    for idx, model in enumerate(models, start=1):
+    attempt_num = 0
+
+    for model in models:
+        if payload_with_search is not None:
+            attempt_num += 1
+            try:
+                response_json = _post_gemini_json(model, payload_with_search, timeout=90)
+                break
+            except Exception as e:
+                logger.warning("Gemini text model %s (googleSearch) failed: %s", model, e)
+                attempt_errors.append(f"{attempt_num}) {model} [googleSearch]: {e}")
+                if not _is_quota_or_tool_error(e):
+                    continue
+
+        attempt_num += 1
         try:
-            response_json = _post_gemini_json(model, payload, timeout=90)
+            response_json = _post_gemini_json(model, payload_no_tools, timeout=90)
             break
         except Exception as e:
             logger.warning("Gemini text model %s failed: %s", model, e)
-            attempt_errors.append(f"{idx}) {model}: {e}")
+            attempt_errors.append(f"{attempt_num}) {model}: {e}")
 
     if response_json is None:
         details = "\n".join(attempt_errors) if attempt_errors else "неизвестная ошибка"
@@ -1112,6 +1259,23 @@ def generate_studio_photo(
     return apply_logo_watermark(raw_studio, logo_path=logo_path)
 
 
+def generate_studio_photo_with_fallback(
+    source_image_bytes: bytes,
+    logo_path: str | Path = DEFAULT_LOGO_PATH,
+) -> tuple[bytes, str | None]:
+    """Генерирует студийное фото с логотипом; при 429 или любой ошибке ИИ накладывает logo_lrl.png на исходник."""
+    try:
+        raw_studio = generate_studio_photo_raw(source_image_bytes)
+        return apply_logo_watermark(raw_studio, logo_path=logo_path), None
+    except Exception as e:
+        logger.warning(
+            "Gemini Image API не ответил (%s) — накладываю logo_lrl.png на исходное фото",
+            e,
+        )
+        fallback_bytes = apply_logo_watermark(source_image_bytes, logo_path=logo_path)
+        return fallback_bytes, str(e)
+
+
 # --- Асинхронная обёртка всего конвейера ---
 
 
@@ -1127,34 +1291,23 @@ async def prepare_opencycle_post(
     source_image_bytes: bytes,
     logo_path: str | Path = DEFAULT_LOGO_PATH,
 ) -> PreparedBikePost:
-    """Параллельно анализирует пост и генерирует студийное фото с логотипом."""
-    text_task = asyncio.to_thread(analyze_post_with_gemini, source_text, source_image_bytes)
-    image_task = asyncio.to_thread(generate_studio_photo, source_image_bytes, logo_path)
-
-    parsed_result, image_result = await asyncio.gather(
-        text_task, image_task, return_exceptions=True
+    """Анализирует пост и готовит фото (при сбое/429 ИИ-фото не роняет карточку, а берёт исходник + logo_lrl.png)."""
+    # Сначала текст, чтобы на Free tier генерация фото не съедала RPM-квоту текстового запроса
+    parsed_result = await asyncio.to_thread(
+        analyze_post_with_gemini, source_text, source_image_bytes
     )
-
-    if isinstance(parsed_result, Exception):
-        raise parsed_result
-
     caption = format_post_caption(parsed_result, source_text=source_text)
 
-    image_warning: str | None = None
-    if isinstance(image_result, Exception):
-        logger.error("Ошибка генерации студийного фото, использую исходник с логотипом: %s", image_result)
-        image_warning = str(image_result)
-        studio_bytes = await asyncio.to_thread(
-            apply_logo_watermark, source_image_bytes, logo_path
-        )
-    else:
-        studio_bytes = image_result
+    studio_bytes, image_warning = await asyncio.to_thread(
+        generate_studio_photo_with_fallback, source_image_bytes, logo_path
+    )
 
     return PreparedBikePost(
         caption=caption,
         studio_photo_bytes=studio_bytes,
         parsed_data=parsed_result,
         image_warning=image_warning,
+        used_fallback_photo=bool(image_warning),
     )
 
 
