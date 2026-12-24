@@ -28,8 +28,10 @@ def extract_price(text):
         if re.search(r"\d", found_price):
             found_price = re.sub(r"(\d)\.(\d{3})", r"\1 \2", found_price)
             found_price = re.sub(
-                r"\s*(?:рублей|руб\.?|р\.?)$", " ₽", found_price, flags=re.IGNORECASE
-            )
+                r"\s*(?:рублей|руб\.?|р\.?)$",
+                " ₽",
+                found_price,
+                flags=re.IGNORECASE)
             found_price = re.sub(r"(\d)\s*(₽|€|\$)", r"\1 \2", found_price)
             if not re.search(r"(₽|€|\$|руб|k|к)", found_price, re.IGNORECASE):
                 found_price += " ₽"
