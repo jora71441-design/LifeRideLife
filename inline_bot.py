@@ -259,13 +259,13 @@ async def _run_opencycle_pipeline(
                 text=(
                     "⚠️ Студийный рендер временно не ответил — на превью исходное фото с логотипом Life Ride Life. "
                     "Нажми «🔄 Перегенерить фото», чтобы повторить генерацию.\n"
-                    f"<code>{html.escape(prepared.image_warning[:240])}</code>"
+                    f"<code>{html.escape(prepared.image_warning[:3000])}</code>"
                 ),
                 parse_mode="HTML",
             )
     except Exception as e:
         await status_msg.edit_text(
-            f"❌ Не удалось подготовить карточку:\n<code>{html.escape(str(e)[:400])}</code>",
+            f"❌ Не удалось подготовить карточку:\n<code>{html.escape(str(e)[:3500])}</code>",
             parse_mode="HTML",
         )
 
@@ -444,7 +444,7 @@ async def _regenerate_draft_photo(draft_id: str) -> None:
             pass
     except Exception as e:
         await status_msg.edit_text(
-            f"❌ Не удалось перегенерировать фото:\n<code>{html.escape(str(e)[:400])}</code>",
+            f"❌ Не удалось перегенерировать фото:\n<code>{html.escape(str(e)[:3500])}</code>",
             parse_mode="HTML",
         )
 
