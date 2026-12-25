@@ -1,6 +1,14 @@
 // === МОДУЛЬ ЭКСПРЕСС-ПОДБОРА БАЙКА (QUIZ) LIFERIDELIFE ===
 
 (function () {
+  const BUDGET_UPPER_BOUNDS = {
+    '0_150k': 150000,
+    '150_250k': 250000,
+    '250_400k': 400000,
+    '400_600k': 600000,
+    unlimited: null
+  };
+
   let quizState = {
     step: 1,
     height: 175,
@@ -13,13 +21,20 @@
       fasterAsphalt: false,
       bikepacking: false
     },
-    budget: '150_250k' // '0_150k', '150_250k', '250_400k', '400_600k'
+    budget: '150_250k', // '0_150k', '150_250k', '250_400k', '400_600k'
+    onlyCarbon: false,
+    onlyElectronic: false,
+    isSaving: false,
+    saveStatus: null, // null | 'success' | 'error'
+    saveMessage: ''
   };
 
   // Расчет параметров геометрии, класса и бюджета
-  function calculateFit() {
-    const h = parseInt(quizState.height, 10) || 175;
-    
+  function calculateFit(stateArg) {
+    const state = stateArg || quizState;
+    const h = parseInt(state.height, 10) || 175;
+    const tasks = state.tasks || {};
+
     // 1. Определение размера рамы по росту
     let sizeTag = '#170_180cm';
     let sizeLabel = 'M (54)';
@@ -29,56 +44,164 @@
     else if (h < 190) { sizeTag = '#180_190cm'; sizeLabel = 'L/XL (56–58)'; }
     else { sizeTag = '#190_200cm'; sizeLabel = 'XL/XXL (58–61)'; }
 
-    // 2. Логика подбора СТРОГО одного класса рамы
+    // 2. Логика подбора класса рамы (синхронизировано с opencycle_pipeline.py и Mini App)
     let recommendedClass = 'Endurance Road';
     let classTag = '#эндуранс';
+    let bikeTypes = ['эндуранс'];
 
-    if (quizState.surface === 'gravel') {
-      recommendedClass = quizState.tasks.bikepacking ? 'Adventure / Touring Gravel' : 'Gravel';
-      classTag = '#гравел';
-    } else if (quizState.surface === 'gravel_asphalt') {
-      if (quizState.posture === 'sport_endurance') {
+    if (state.surface === 'gravel') {
+      if (tasks.bikepacking) {
+        recommendedClass = 'Adventure / Touring Gravel';
+        classTag = '#гравел';
+        bikeTypes = ['гравел', 'туринг'];
+      } else {
+        recommendedClass = 'Gravel';
+        classTag = '#гравел';
+        bikeTypes = ['гравел'];
+      }
+    } else if (state.surface === 'gravel_asphalt') {
+      if (state.posture === 'sport_endurance') {
         recommendedClass = 'Fast Gravel / Спорт-гравел';
-        classTag = '#гравел';
-      } else if (quizState.posture === 'race') {
+      } else if (state.posture === 'race') {
         recommendedClass = 'Race Gravel';
-        classTag = '#гравел';
       } else {
         recommendedClass = 'Comfort Gravel';
-        classTag = '#гравел';
       }
-    } else if (quizState.surface === 'asphalt_gravel') {
-      if (quizState.posture === 'race') {
+      classTag = '#гравел';
+      bikeTypes = tasks.bikepacking ? ['гравел', 'туринг'] : ['гравел'];
+    } else if (state.surface === 'asphalt_gravel') {
+      if (state.posture === 'race') {
         recommendedClass = 'Aero / Race Road';
         classTag = '#шоссер';
-      } else if (quizState.posture === 'sport_endurance') {
+        bikeTypes = ['шоссер', 'аэрошоссер'];
+      } else if (state.posture === 'sport_endurance') {
         recommendedClass = 'Спорт-эндюранс / All-Road';
         classTag = '#гоночныйэндуранс';
+        bikeTypes = ['гоночныйэндуранс'];
       } else {
         recommendedClass = 'Endurance Road / All-Road';
         classTag = '#эндуранс';
+        bikeTypes = ['эндуранс'];
       }
     } else {
-      if (quizState.posture === 'race') {
+      if (state.posture === 'race') {
         recommendedClass = 'Aero / Race Road';
         classTag = '#шоссер';
-      } else if (quizState.posture === 'sport_endurance') {
+        bikeTypes = ['шоссер', 'аэрошоссер'];
+      } else if (state.posture === 'sport_endurance') {
         recommendedClass = 'Спорт-эндюранс';
         classTag = '#гоночныйэндуранс';
+        bikeTypes = ['гоночныйэндуранс'];
       } else {
         recommendedClass = 'Endurance Road';
         classTag = '#эндуранс';
+        bikeTypes = ['эндуранс'];
       }
     }
 
     // 3. Сопоставление тега бюджета каталога строго по хэштегам LifeRideLife
     let budgetTag = '#150_250к';
-    if (quizState.budget === '0_150k') budgetTag = '#0_150к';
-    else if (quizState.budget === '150_250k') budgetTag = '#150_250к';
-    else if (quizState.budget === '250_400k') budgetTag = '#250_400к';
-    else if (quizState.budget === '400_600k') budgetTag = '#400_600к';
+    if (state.budget === '0_150k') budgetTag = '#0_150к';
+    else if (state.budget === '150_250k') budgetTag = '#150_250к';
+    else if (state.budget === '250_400k') budgetTag = '#250_400к';
+    else if (state.budget === '400_600k') budgetTag = '#400_600к';
 
-    return { sizeTag, sizeLabel, recommendedClass, classTag, budgetTag };
+    const budgetMax = Object.prototype.hasOwnProperty.call(BUDGET_UPPER_BOUNDS, state.budget)
+      ? BUDGET_UPPER_BOUNDS[state.budget]
+      : 250000;
+
+    return { sizeTag, sizeLabel, recommendedClass, classTag, bikeTypes, budgetTag, budgetMax };
+  }
+
+  // Единый маппинг ответов формы подбора в поля таблицы lrl_user_profiles
+  function mapQuizStateToProfile(stateArg) {
+    const state = stateArg || quizState;
+    const fit = calculateFit(state);
+    const heightVal = parseInt(state.height, 10) || 175;
+    const inseamVal = state.knowInseam ? (parseInt(state.inseam, 10) || null) : null;
+
+    const tasksList = [];
+    if (state.tasks?.bikepacking) tasksList.push('bikepacking');
+    if (state.tasks?.longDistance) tasksList.push('long_distance');
+    if (state.tasks?.fasterAsphalt) tasksList.push('faster_asphalt');
+
+    return {
+      height_cm: heightVal,
+      inseam_cm: inseamVal,
+      surface: state.surface || 'asphalt_gravel',
+      riding_style: state.posture || 'sport_endurance',
+      bike_types: fit.bikeTypes.slice(),
+      tasks: tasksList,
+      budget_max: fit.budgetMax,
+      only_carbon: Boolean(state.onlyCarbon),
+      only_electronic: Boolean(state.onlyElectronic)
+    };
+  }
+
+  // Предзаполнение формы из сохранённого профиля lrl_user_profiles
+  function prefillQuizFromProfile(profile) {
+    if (!profile || typeof profile !== 'object') return;
+
+    const h = parseInt(profile.height_cm, 10);
+    if (h >= 140 && h <= 215) {
+      quizState.height = Math.max(145, Math.min(205, h));
+    }
+
+    const inseam = parseInt(profile.inseam_cm, 10);
+    if (inseam >= 50 && inseam <= 115) {
+      quizState.knowInseam = true;
+      quizState.inseam = Math.max(65, Math.min(100, inseam));
+    } else {
+      quizState.knowInseam = false;
+    }
+
+    const validSurfaces = ['road', 'asphalt_gravel', 'gravel_asphalt', 'gravel'];
+    if (profile.surface && validSurfaces.includes(profile.surface)) {
+      quizState.surface = profile.surface;
+    } else if (Array.isArray(profile.bike_types)) {
+      const typesLower = profile.bike_types.map(t => String(t).toLowerCase());
+      if (typesLower.includes('гравел') || typesLower.includes('туринг')) {
+        quizState.surface = 'gravel';
+      } else if (typesLower.length > 0) {
+        quizState.surface = 'road';
+      }
+    }
+
+    const validPostures = ['comfort_endurance', 'sport_endurance', 'race'];
+    if (profile.riding_style && validPostures.includes(profile.riding_style)) {
+      quizState.posture = profile.riding_style;
+    } else if (Array.isArray(profile.bike_types)) {
+      const typesLower = profile.bike_types.map(t => String(t).toLowerCase());
+      if (typesLower.includes('аэрошоссер') || typesLower.includes('шоссер')) {
+        quizState.posture = 'race';
+      } else if (typesLower.includes('гоночныйэндуранс')) {
+        quizState.posture = 'sport_endurance';
+      } else if (typesLower.includes('эндуранс')) {
+        quizState.posture = 'comfort_endurance';
+      }
+    }
+
+    const tasksLower = (profile.tasks || []).map(t => String(t).toLowerCase());
+    quizState.tasks = {
+      longDistance: tasksLower.includes('long_distance'),
+      fasterAsphalt: tasksLower.includes('faster_asphalt'),
+      bikepacking: tasksLower.includes('bikepacking') || tasksLower.includes('байкпакинг')
+    };
+
+    const bMax = profile.budget_max === null || profile.budget_max === undefined
+      ? null
+      : Number(profile.budget_max);
+    if (bMax && bMax > 0) {
+      if (bMax <= 150000) quizState.budget = '0_150k';
+      else if (bMax <= 250000) quizState.budget = '150_250k';
+      else if (bMax <= 400000) quizState.budget = '250_400k';
+      else quizState.budget = '400_600k';
+    } else if (bMax === null) {
+      quizState.budget = '400_600k';
+    }
+
+    quizState.onlyCarbon = Boolean(profile.only_carbon);
+    quizState.onlyElectronic = Boolean(profile.only_electronic);
   }
 
   // Создание модального окна в DOM
@@ -120,7 +243,7 @@
     const bar = document.getElementById('quiz-progress-bar');
     if (!container || !bar) return;
 
-    bar.style.width = (quizState.step * 25) + '%';
+    bar.style.width = Math.min(100, quizState.step * 25) + '%';
 
     if (quizState.step === 1) {
       container.innerHTML = `
@@ -201,7 +324,7 @@
       `;
     } else if (quizState.step === 5) {
       const fit = calculateFit();
-      
+
       let surfaceText = 'Асфальт / гравий (70% / 30%)';
       if (quizState.surface === 'road') surfaceText = 'Шоссе / асфальт 100%';
       if (quizState.surface === 'gravel_asphalt') surfaceText = 'Гравий / асфальт (70% / 30%)';
@@ -222,17 +345,43 @@
       if (quizState.budget === '250_400k') budgetText = '250 000 – 400 000 ₽';
       if (quizState.budget === '400_600k') budgetText = '400 000 – 600 000 ₽';
 
-      const fullSummary = `Резюме подбора LifeRideLife:\n\n• Рост: ${quizState.height} см (размер рамы: ${fit.sizeLabel})\n• Покрытие: ${surfaceText}\n• Посадка: ${postureText}\n• Дополнительные задачи: ${tasksStr}\n• Рекомендованный класс: ${fit.recommendedClass}\n• Бюджет: ${budgetText}`;
+      const inseamSummaryLine = quizState.knowInseam ? `\n• Инсим: ${quizState.inseam} см` : '';
+      const fullSummary = `Резюме подбора LifeRideLife:\n\n• Рост: ${quizState.height} см (размер рамы: ${fit.sizeLabel})${inseamSummaryLine}\n• Покрытие: ${surfaceText}\n• Посадка: ${postureText}\n• Дополнительные задачи: ${tasksStr}\n• Рекомендованный класс: ${fit.recommendedClass}\n• Бюджет: ${budgetText}`;
+
+      let saveFeedbackHtml = '';
+      if (quizState.saveStatus === 'success') {
+        saveFeedbackHtml = `
+          <div id="quiz-radar-feedback" style="background: rgba(46, 204, 113, 0.16); border: 1px solid rgba(46, 204, 113, 0.4); color: #86efac; border-radius: 10px; padding: 10px 12px; font-size: 12px; line-height: 1.4;">
+            ${quizState.saveMessage}
+          </div>
+        `;
+      } else if (quizState.saveStatus === 'error') {
+        saveFeedbackHtml = `
+          <div id="quiz-radar-feedback" style="background: rgba(239, 68, 68, 0.15); border: 1px solid rgba(239, 68, 68, 0.35); color: #fca5a5; border-radius: 10px; padding: 10px 12px; font-size: 12px; line-height: 1.4;">
+            ⚠️ ${quizState.saveMessage}
+          </div>
+        `;
+      }
+
+      const saveBtnLabel = quizState.isSaving
+        ? '⏳ Сохраняю в Вело-радар...'
+        : (quizState.saveStatus === 'success' ? '✅ Сохранено в Вело-радар' : '🔔 Сохранить в Вело-радар');
 
       container.innerHTML = `
         <div style="background: rgba(36, 161, 222, 0.1); border: 1px solid rgba(36, 161, 222, 0.3); border-radius: 12px; padding: 14px; margin-bottom: 16px; font-size: 13px; line-height: 1.5;">
           <div style="font-weight: 700; color: #24a1de; margin-bottom: 8px; font-size: 14px;">📋 Твое персональное резюме:</div>
-          <div>📏 <strong>Размер рамы:</strong> ${fit.sizeLabel}</div>
+          <div>📏 <strong>Размер рамы:</strong> ${fit.sizeLabel}${quizState.knowInseam ? ` (инсим ${quizState.inseam} см)` : ''}</div>
           <div>🚲 <strong>Класс:</strong> ${fit.recommendedClass}</div>
           <div>💰 <strong>Бюджет:</strong> ${budgetText}</div>
         </div>
 
         <div style="display: flex; flex-direction: column; gap: 8px;">
+          <button id="quiz-save-radar-btn" onclick="quizSaveToRadar()" ${quizState.isSaving ? 'disabled' : ''} style="padding: 12px; border-radius: 10px; background: linear-gradient(135deg, #2ecc71, #1e9e56); color: #fff; font-weight: 700; border: none; cursor: pointer; box-shadow: 0 4px 14px rgba(46, 204, 113, 0.3); opacity: ${quizState.isSaving ? '0.7' : '1'};">
+            ${saveBtnLabel}
+          </button>
+
+          ${saveFeedbackHtml}
+
           <button onclick="quizApplyFilters('${fit.sizeTag}', '${fit.classTag}', '${fit.budgetTag}')" style="padding: 12px; border-radius: 10px; background: rgba(255,255,255,0.12); border: 1px solid rgba(255,255,255,0.2); color: #fff; font-weight: 600; cursor: pointer;">
             🔍 Показать подходящие в наличии
           </button>
@@ -282,9 +431,17 @@
   }
 
   // Методы управления
-  window.openQuiz = function () {
+  window.openQuiz = function (prefillProfile) {
     injectQuizModal();
+    if (prefillProfile) {
+      prefillQuizFromProfile(prefillProfile);
+    } else if (window.lrlUserProfile) {
+      prefillQuizFromProfile(window.lrlUserProfile);
+    }
     quizState.step = 1;
+    quizState.isSaving = false;
+    quizState.saveStatus = null;
+    quizState.saveMessage = '';
     renderStep();
     const modal = document.getElementById('lrl-quiz-modal');
     if (modal) modal.style.display = 'flex';
@@ -301,11 +458,15 @@
   };
 
   window.quizPrev = function () {
+    quizState.saveStatus = null;
+    quizState.saveMessage = '';
     quizState.step--;
     renderStep();
   };
 
   window.quizFinish = function () {
+    quizState.saveStatus = null;
+    quizState.saveMessage = '';
     quizState.step = 5;
     renderStep();
   };
@@ -338,29 +499,90 @@
     renderStep();
   };
 
+  window.quizSaveToRadar = async function () {
+    if (quizState.isSaving) return;
+
+    const initData = typeof window.getTelegramInitData === 'function'
+      ? window.getTelegramInitData()
+      : String(window.Telegram?.WebApp?.initData || '').trim();
+
+    if (!initData) {
+      quizState.saveStatus = 'error';
+      quizState.saveMessage = 'Открой каталог внутри Telegram-помощника Life Ride Life, чтобы сохранить параметры в «Вело-радар».';
+      renderStep();
+      return;
+    }
+
+    quizState.isSaving = true;
+    quizState.saveStatus = null;
+    quizState.saveMessage = '';
+    renderStep();
+
+    const payload = mapQuizStateToProfile(quizState);
+    try {
+      let data;
+      if (typeof window.lrlApiFetch === 'function') {
+        data = await window.lrlApiFetch('/api/profile', {
+          method: 'POST',
+          body: JSON.stringify(payload)
+        });
+      } else {
+        const baseUrl = window.LRL_API_BASE_URL || 'https://liferidelife.onrender.com';
+        const resp = await fetch(`${baseUrl}/api/profile`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Telegram-Init-Data': initData
+          },
+          body: JSON.stringify(payload)
+        });
+        data = await resp.json();
+        if (!resp.ok || data.ok === false) {
+          throw new Error(data.error || `Ошибка сервера (${resp.status})`);
+        }
+      }
+
+      quizState.saveStatus = 'success';
+      quizState.saveMessage = '✅ Сохранено! Помощник пришлёт уведомление, как только появится подходящий байк';
+      if (data && data.profile && typeof window.updateCabinetProfileFromSave === 'function') {
+        window.updateCabinetProfileFromSave(data.profile);
+      }
+    } catch (err) {
+      quizState.saveStatus = 'error';
+      quizState.saveMessage = err.message || 'Не удалось сохранить параметры. Попробуй чуть позже.';
+    } finally {
+      quizState.isSaving = false;
+      renderStep();
+    }
+  };
+
   window.quizApplyFilters = function (sizeTag, singleClassTag, budgetTag) {
     window.closeQuiz();
     if (typeof window.setCategory === 'function') {
       window.setCategory('bikes');
     }
-    
-    // Выставляем 3 фильтра: [Размер, Класс, Бюджет]
+
+    // Выставляем фильтры: [В наличии, Размер, Класс, Бюджет]
     if (window.selectedTags) {
       window.selectedTags.clear();
-      document.querySelectorAll('.tag-pill').forEach(p => p.classList.remove('active'));
+      const tagsToActivate = ['#вналичии', sizeTag, singleClassTag, budgetTag].filter(Boolean);
 
-      const tagsToActivate = [sizeTag, singleClassTag, budgetTag].filter(Boolean);
-      tagsToActivate.forEach(t => window.selectedTags.add(t));
+      if (typeof window.applyTagSelection === 'function' && typeof window.getFilterGroup === 'function') {
+        tagsToActivate.forEach(t => window.applyTagSelection(window.selectedTags, t, window.getFilterGroup(t)));
+      } else {
+        tagsToActivate.forEach(t => window.selectedTags.add(t));
+      }
 
-      // Подсвечиваем кнопки тегов в UI (с защитой от различий 'к' и 'k')
       document.querySelectorAll('.tag-pill').forEach(pill => {
-        const onclickAttr = (pill.getAttribute('onclick') || '').toLowerCase().replace(/к/g, 'k');
+        const onclickAttr = (pill.getAttribute('onclick') || '').toLowerCase().replace(/#(\d+_\d+)к/g, '#$1k');
         const isMatched = tagsToActivate.some(t => {
-          const cleanT = t.toLowerCase().replace(/к/g, 'k');
+          const cleanT = t.toLowerCase().replace(/^#(\d+_\d+)к$/, '#$1k');
           return onclickAttr.includes("'" + cleanT + "'") || onclickAttr.includes('"' + cleanT + '"');
         });
         if (isMatched) {
           pill.classList.add('active');
+        } else {
+          pill.classList.remove('active');
         }
       });
 
@@ -378,4 +600,8 @@
       window.open(url, '_blank');
     }
   };
+
+  window.calculateFit = calculateFit;
+  window.mapQuizStateToProfile = mapQuizStateToProfile;
+  window.prefillQuizFromProfile = prefillQuizFromProfile;
 })();

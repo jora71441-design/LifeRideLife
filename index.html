@@ -37,6 +37,7 @@
   <!-- Главные категории -->
   <div class="tabs">
     <button class="tab-btn active" onclick="setCategory('bikes')">🚲 Велосипеды</button>
+    <button class="tab-btn" onclick="setCategory('cabinet')">👤 Кабинет</button>
     <button class="tab-btn" onclick="setCategory('upgrade_kits')">⚡ Upgrade Kits</button>
     <button class="tab-btn" onclick="setCategory('components')">⚙️ Комплектующие</button>
     <button class="tab-btn" onclick="setCategory('guides')">💡 Полезности</button>
@@ -214,6 +215,9 @@
       Настроить посадку 🚀
     </button>
   </div>
+
+  <!-- Личный кабинет (отображается во вкладке «👤 Кабинет») -->
+  <div class="cabinet-section" id="cabinet-section" style="display: none;"></div>
 
   <!-- Карточки товаров -->
   <div class="catalog" id="catalog">

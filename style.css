@@ -369,3 +369,144 @@ body {
   transform: scale(0.98);
   background: rgba(255, 255, 255, 0.15);
 }
+
+/* Личный кабинет (вкладка «👤 Кабинет») */
+.cabinet-section {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin: 12px 0 24px 0;
+}
+
+.cabinet-card {
+  background: var(--card-bg);
+  border-radius: 16px;
+  padding: 18px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.28);
+}
+
+.cabinet-card-cert {
+  background: linear-gradient(135deg, rgba(36, 161, 222, 0.16), rgba(46, 204, 113, 0.1));
+  border-color: rgba(36, 161, 222, 0.35);
+}
+
+.cabinet-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.cabinet-card-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  color: #ffffff;
+}
+
+.cabinet-card-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: #cbd5e1;
+}
+
+.cabinet-status-pill {
+  font-size: 12px;
+  font-weight: 700;
+  padding: 4px 10px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.cabinet-status-pill.is-active {
+  background: rgba(46, 204, 113, 0.18);
+  color: var(--badge-green);
+  border: 1px solid rgba(46, 204, 113, 0.35);
+}
+
+.cabinet-status-pill.is-paused {
+  background: rgba(245, 158, 11, 0.16);
+  color: #fbbf24;
+  border: 1px solid rgba(245, 158, 11, 0.32);
+}
+
+.cabinet-params-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin: 14px 0 16px 0;
+}
+
+.cabinet-param-item {
+  background: rgba(15, 23, 42, 0.7);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+
+.cabinet-param-item.full {
+  grid-column: span 2;
+}
+
+.cabinet-param-label {
+  display: block;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: #7e8c9b;
+  margin-bottom: 4px;
+}
+
+.cabinet-param-value {
+  font-size: 13px;
+  font-weight: 600;
+  color: #f8fafc;
+  line-height: 1.35;
+}
+
+.cabinet-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cabinet-btn {
+  width: 100%;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: none;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  text-align: center;
+  color: #ffffff;
+  background: var(--accent-color);
+  transition: opacity 0.15s ease, transform 0.15s ease;
+}
+
+.cabinet-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.cabinet-btn-secondary {
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  font-weight: 600;
+}
+
+.cabinet-btn-pause {
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  color: #fde68a;
+}
+
+.cabinet-btn-resume {
+  background: rgba(46, 204, 113, 0.18);
+  border: 1px solid rgba(46, 204, 113, 0.4);
+  color: #86efac;
+}
+

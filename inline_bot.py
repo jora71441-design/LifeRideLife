@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 import os
 import re
@@ -48,6 +50,10 @@ from supabase_queue import (
 )
 from radar_profiles import (
     CLASS_CODE_TO_VALUE,
+    MAX_HEIGHT_CM,
+    MAX_INSEAM_CM,
+    MIN_HEIGHT_CM,
+    MIN_INSEAM_CM,
     RADAR_BUDGET_OPTIONS,
     RADAR_CLASS_OPTIONS,
     RADAR_TASK_OPTIONS,
@@ -65,6 +71,7 @@ from radar_profiles import (
     parse_height_input,
     set_radar_active,
     upsert_user_profile,
+    verify_telegram_init_data,
 )
 
 TOKEN = os.getenv("BOT_TOKEN")
@@ -80,6 +87,15 @@ CHANNEL_CTA_URL = "https://t.me/liferidelife_bot/app?startapp=filter"
 PITI4_URL = "https://t.me/Piti4"
 CABINET_BUTTON_TEXT = "👤 Мой кабинет"
 RADAR_NOTIFY_DELAY_SECONDS = 0.05
+DEFAULT_CORS_ORIGIN = "https://jora71441-design.github.io"
+ALLOWED_CORS_ORIGINS = frozenset(
+    {DEFAULT_CORS_ORIGIN}
+    | {
+        origin.strip().rstrip("/")
+        for origin in os.getenv("CORS_EXTRA_ORIGINS", "").split(",")
+        if origin.strip()
+    }
+)
 
 ALBUM_BUFFER_DELAY = 2.0
 MAX_DRAFTS_IN_MEMORY = 20
@@ -1756,15 +1772,307 @@ async def on_shutdown(bot: Bot):
     _scheduler_task = None
 
 
+# --- Безопасный HTTP API для Mini App (CORS + проверка Telegram.WebApp.initData) ---
+
+
+def build_cors_headers(request: web.Request | None = None) -> dict[str, str]:
+    """Формирует CORS-заголовки для запросов из Mini App (GitHub Pages)."""
+    origin = ""
+    if request is not None:
+        origin = (request.headers.get("Origin") or "").strip().rstrip("/")
+    allowed_origin = origin if origin in ALLOWED_CORS_ORIGINS else DEFAULT_CORS_ORIGIN
+    return {
+        "Access-Control-Allow-Origin": allowed_origin,
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, X-Telegram-Init-Data, Authorization",
+        "Access-Control-Max-Age": "86400",
+        "Vary": "Origin",
+    }
+
+
+def _api_json_response(
+    payload: dict[str, Any],
+    *,
+    status: int = 200,
+    request: web.Request | None = None,
+) -> web.Response:
+    return web.Response(
+        text=json.dumps(payload, ensure_ascii=False),
+        status=status,
+        content_type="application/json",
+        headers=build_cors_headers(request),
+    )
+
+
+def _extract_init_data_from_request(request: web.Request) -> str:
+    direct = (request.headers.get("X-Telegram-Init-Data") or "").strip()
+    if direct:
+        return direct
+    auth_header = (request.headers.get("Authorization") or "").strip()
+    if auth_header.lower().startswith("tma "):
+        return auth_header[4:].strip()
+    return ""
+
+
+def _authenticate_miniapp_request(
+    request: web.Request,
+) -> tuple[dict[str, Any] | None, web.Response | None]:
+    """Проверяет Telegram.WebApp.initData и возвращает проверенного пользователя либо 401-ответ."""
+    init_data = _extract_init_data_from_request(request)
+    bot_token = TOKEN or os.getenv("BOT_TOKEN", "")
+    try:
+        user_info = verify_telegram_init_data(init_data, bot_token)
+        return user_info, None
+    except ValueError as e:
+        return None, _api_json_response(
+            {"ok": False, "error": str(e)},
+            status=401,
+            request=request,
+        )
+
+
+async def api_options_handler(request: web.Request) -> web.Response:
+    """Обрабатывает CORS preflight OPTIONS-запросы для /api/profile*."""
+    return web.Response(status=204, headers=build_cors_headers(request))
+
+
+async def api_get_profile(request: web.Request) -> web.Response:
+    """GET /api/profile — возвращает профиль пользователя из lrl_user_profiles или {exists: false}."""
+    tg_user, err_resp = _authenticate_miniapp_request(request)
+    if err_resp is not None or tg_user is None:
+        return err_resp  # type: ignore[return-value]
+
+    if not is_supabase_configured():
+        return _api_json_response(
+            {"ok": False, "error": "Хранилище профилей не настроено."},
+            status=503,
+            request=request,
+        )
+
+    try:
+        profile = await asyncio.to_thread(get_user_profile, tg_user["telegram_id"])
+    except Exception as e:
+        return _api_json_response(
+            {"ok": False, "error": f"Не удалось загрузить профиль: {e}"},
+            status=502,
+            request=request,
+        )
+
+    if not profile:
+        return _api_json_response(
+            {"ok": True, "exists": False, "profile": None},
+            status=200,
+            request=request,
+        )
+    return _api_json_response(
+        {"ok": True, "exists": True, "profile": profile},
+        status=200,
+        request=request,
+    )
+
+
+async def api_save_profile(request: web.Request) -> web.Response:
+    """POST /api/profile — сохраняет/обновляет профиль пользователя в lrl_user_profiles."""
+    tg_user, err_resp = _authenticate_miniapp_request(request)
+    if err_resp is not None or tg_user is None:
+        return err_resp  # type: ignore[return-value]
+
+    if not is_supabase_configured():
+        return _api_json_response(
+            {"ok": False, "error": "Хранилище профилей не настроено."},
+            status=503,
+            request=request,
+        )
+
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise ValueError("Ожидается JSON-объект.")
+    except Exception:
+        return _api_json_response(
+            {"ok": False, "error": "Некорректный JSON в теле запроса."},
+            status=400,
+            request=request,
+        )
+
+    height_raw = body.get("height_cm")
+    height_cm: int | None = None
+    if height_raw not in (None, ""):
+        try:
+            height_cm = int(height_raw)
+        except (TypeError, ValueError):
+            return _api_json_response(
+                {"ok": False, "error": "Поле height_cm должно быть числом."},
+                status=400,
+                request=request,
+            )
+        if not (MIN_HEIGHT_CM <= height_cm <= MAX_HEIGHT_CM):
+            return _api_json_response(
+                {
+                    "ok": False,
+                    "error": f"Рост должен быть в диапазоне от {MIN_HEIGHT_CM} до {MAX_HEIGHT_CM} см.",
+                },
+                status=400,
+                request=request,
+            )
+
+    inseam_cm: int | None = None
+    has_inseam_key = "inseam_cm" in body
+    if has_inseam_key and body.get("inseam_cm") not in (None, "", 0):
+        try:
+            inseam_cm = int(body["inseam_cm"])
+        except (TypeError, ValueError):
+            return _api_json_response(
+                {"ok": False, "error": "Поле inseam_cm должно быть числом."},
+                status=400,
+                request=request,
+            )
+        if not (MIN_INSEAM_CM <= inseam_cm <= MAX_INSEAM_CM):
+            return _api_json_response(
+                {
+                    "ok": False,
+                    "error": f"Инсим должен быть в диапазоне от {MIN_INSEAM_CM} до {MAX_INSEAM_CM} см.",
+                },
+                status=400,
+                request=request,
+            )
+
+    budget_raw = body.get("budget_max")
+    budget_max: int | None = None
+    if budget_raw not in (None, "", 0):
+        try:
+            budget_max = int(budget_raw)
+        except (TypeError, ValueError):
+            return _api_json_response(
+                {"ok": False, "error": "Поле budget_max должно быть числом или null."},
+                status=400,
+                request=request,
+            )
+        if budget_max <= 0:
+            budget_max = None
+
+    raw_bike_types = body.get("bike_types")
+    bike_types = list(raw_bike_types) if isinstance(raw_bike_types, list) else []
+    raw_tasks = body.get("tasks")
+    tasks = list(raw_tasks) if isinstance(raw_tasks, list) else []
+
+    profile_payload: dict[str, Any] = {
+        "telegram_id": tg_user["telegram_id"],
+        "username": tg_user.get("username"),
+        "first_name": tg_user.get("first_name"),
+        "height_cm": height_cm,
+        "budget_max": budget_max,
+        "bike_types": bike_types,
+        "tasks": tasks,
+        "only_carbon": bool(body.get("only_carbon", False)),
+        "only_electronic": bool(body.get("only_electronic", False)),
+        "radar_active": True,
+        "is_blocked": False,
+        "marketing_opt_in": bool(body.get("marketing_opt_in", True)),
+    }
+    if has_inseam_key:
+        profile_payload["inseam_cm"] = inseam_cm
+    if "surface" in body:
+        profile_payload["surface"] = body.get("surface")
+    if "riding_style" in body:
+        profile_payload["riding_style"] = body.get("riding_style")
+
+    try:
+        saved = await asyncio.to_thread(upsert_user_profile, profile_payload)
+    except Exception as e:
+        return _api_json_response(
+            {"ok": False, "error": f"Не удалось сохранить профиль: {e}"},
+            status=502,
+            request=request,
+        )
+
+    return _api_json_response(
+        {"ok": True, "exists": True, "profile": saved},
+        status=200,
+        request=request,
+    )
+
+
+async def api_toggle_profile(request: web.Request) -> web.Response:
+    """POST /api/profile/toggle — переключает radar_active (true / false)."""
+    tg_user, err_resp = _authenticate_miniapp_request(request)
+    if err_resp is not None or tg_user is None:
+        return err_resp  # type: ignore[return-value]
+
+    if not is_supabase_configured():
+        return _api_json_response(
+            {"ok": False, "error": "Хранилище профилей не настроено."},
+            status=503,
+            request=request,
+        )
+
+    try:
+        existing = await asyncio.to_thread(get_user_profile, tg_user["telegram_id"])
+    except Exception as e:
+        return _api_json_response(
+            {"ok": False, "error": f"Не удалось загрузить профиль: {e}"},
+            status=502,
+            request=request,
+        )
+
+    if not existing:
+        return _api_json_response(
+            {"ok": False, "exists": False, "error": "Профиль «Вело-радара» ещё не создан."},
+            status=404,
+            request=request,
+        )
+
+    explicit_state: bool | None = None
+    try:
+        raw_body = await request.text()
+        if raw_body and raw_body.strip():
+            parsed_body = json.loads(raw_body)
+            if isinstance(parsed_body, dict) and "radar_active" in parsed_body:
+                explicit_state = bool(parsed_body["radar_active"])
+    except Exception:
+        return _api_json_response(
+            {"ok": False, "error": "Некорректный JSON в теле запроса."},
+            status=400,
+            request=request,
+        )
+
+    new_active = (not bool(existing.get("radar_active"))) if explicit_state is None else explicit_state
+
+    try:
+        updated = await asyncio.to_thread(set_radar_active, tg_user["telegram_id"], new_active)
+    except Exception as e:
+        return _api_json_response(
+            {"ok": False, "error": f"Не удалось обновить статус радара: {e}"},
+            status=502,
+            request=request,
+        )
+
+    return _api_json_response(
+        {
+            "ok": True,
+            "exists": True,
+            "radar_active": new_active,
+            "profile": updated or {**existing, "radar_active": new_active},
+        },
+        status=200,
+        request=request,
+    )
+
+
 def main():
     dp.startup.register(on_startup)
     dp.shutdown.register(on_shutdown)
     app = web.Application()
 
     async def healthcheck(request):
-        return web.Response(text="Bot is alive!", status=200)
+        return web.Response(text="Helper is alive!", status=200)
 
     app.router.add_get("/", healthcheck)
+    app.router.add_route("OPTIONS", "/api/profile", api_options_handler)
+    app.router.add_get("/api/profile", api_get_profile)
+    app.router.add_post("/api/profile", api_save_profile)
+    app.router.add_route("OPTIONS", "/api/profile/toggle", api_options_handler)
+    app.router.add_post("/api/profile/toggle", api_toggle_profile)
 
     webhook_requests_handler = SimpleRequestHandler(
         dispatcher=dp,
