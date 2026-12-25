@@ -10,6 +10,7 @@
 body {
   margin: 0;
   padding: 12px;
+  padding-bottom: calc(86px + env(safe-area-inset-bottom, 0px));
   background-color: var(--bg-color);
   color: var(--text-color);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -27,29 +28,62 @@ body {
   cursor: pointer;
 }
 
-.tabs {
+/* Нижняя фиксированная панель навигации (в стиле Abhaz Band Hub) */
+.bottom-nav {
+  position: fixed;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  z-index: 900;
   display: flex;
-  gap: 8px;
-  overflow-x: auto;
-  padding-bottom: 8px;
-  margin-bottom: 12px;
-  scrollbar-width: none;
+  align-items: stretch;
+  justify-content: space-around;
+  gap: 2px;
+  padding: 6px 6px calc(8px + env(safe-area-inset-bottom, 0px));
+  background: rgba(17, 25, 33, 0.96);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 0 -6px 24px rgba(0, 0, 0, 0.38);
 }
-.tabs::-webkit-scrollbar { display: none; }
 
-.tab-btn {
-  background: var(--card-bg);
-  color: var(--text-color);
-  border: 1px solid rgba(255,255,255,0.1);
-  padding: 8px 14px;
-  border-radius: 20px;
-  white-space: nowrap;
-  font-size: 13px;
+.bottom-nav-btn {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 6px 2px;
+  border: none;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--text-muted);
   cursor: pointer;
+  transition: color 0.18s ease, background 0.18s ease;
+  -webkit-tap-highlight-color: transparent;
 }
-.tab-btn.active {
-  background: var(--accent-color);
-  border-color: var(--accent-color);
+
+.bottom-nav-btn.active {
+  color: var(--accent-color);
+  background: rgba(36, 161, 222, 0.12);
+}
+
+.bottom-nav-icon {
+  font-size: 19px;
+  line-height: 1;
+}
+
+.bottom-nav-label {
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: -0.2px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .filter-group {
