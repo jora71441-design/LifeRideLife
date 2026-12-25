@@ -17,6 +17,8 @@ from aiogram.types import (
     InlineQueryResultsButton,
     InlineKeyboardMarkup,
     InlineKeyboardButton,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
 )
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from github_uploader import ADMIN_ID, resolve_repo_path, commit_file_to_github
@@ -44,6 +46,26 @@ from supabase_queue import (
     mark_post_failed,
     mark_post_published,
 )
+from radar_profiles import (
+    CLASS_CODE_TO_VALUE,
+    RADAR_BUDGET_OPTIONS,
+    RADAR_CLASS_OPTIONS,
+    RADAR_TASK_OPTIONS,
+    TASK_CODE_TO_VALUE,
+    build_demand_report,
+    find_matching_catalog_bikes,
+    format_cabinet_text,
+    format_instant_matches_text,
+    format_radar_match_notification,
+    get_user_profile,
+    is_telegram_forbidden_error,
+    list_active_radar_profiles,
+    mark_user_blocked,
+    match_post_to_profile,
+    parse_height_input,
+    set_radar_active,
+    upsert_user_profile,
+)
 
 TOKEN = os.getenv("BOT_TOKEN")
 WEBHOOK_HOST = os.getenv("RENDER_EXTERNAL_URL", "https://liferidelife.onrender.com")
@@ -55,6 +77,9 @@ PRODUCTS_URL = "https://jora71441-design.github.io/LifeRideLife/products.json"
 BASE_IMG_URL = "https://jora71441-design.github.io/LifeRideLife"
 CHANNEL_CTA_TEXT = "🚲 Подобрать вариант под себя"
 CHANNEL_CTA_URL = "https://t.me/liferidelife_bot/app?startapp=filter"
+PITI4_URL = "https://t.me/Piti4"
+CABINET_BUTTON_TEXT = "👤 Мой кабинет"
+RADAR_NOTIFY_DELAY_SECONDS = 0.05
 
 ALBUM_BUFFER_DELAY = 2.0
 MAX_DRAFTS_IN_MEMORY = 20
@@ -66,6 +91,7 @@ _album_buffers: dict[str, dict[str, Any]] = {}
 _drafts: dict[str, dict[str, Any]] = {}
 _admin_editing_draft_id: dict[int, str] = {}
 _admin_photo_replace_draft_id: dict[int, str] = {}
+_radar_sessions: dict[int, dict[str, Any]] = {}
 _background_tasks: set[asyncio.Task[Any]] = set()
 _scheduler_task: asyncio.Task[Any] | None = None
 _publish_lock = asyncio.Lock()
@@ -89,25 +115,275 @@ def get_cached_products():
     return _catalog_cache["items"]
 
 
+def _load_catalog_items_list() -> list[dict[str, Any]]:
+    """Возвращает актуальный список товаров из products.json (с fallback на локальный файл)."""
+    items_map = get_cached_products()
+    if items_map:
+        return list(items_map.values())
+    local_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "products.json")
+    try:
+        with open(local_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, list):
+                return data
+    except Exception as e:
+        print(f"[WARN] Не удалось прочитать локальный products.json: {e}")
+    return []
+
+
+def _extract_command_payload(text: str | None) -> str:
+    raw = (text or "").strip()
+    parts = raw.split(maxsplit=1)
+    return parts[1].strip() if len(parts) > 1 else ""
+
+
+def _build_main_reply_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text=CABINET_BUTTON_TEXT)]],
+        resize_keyboard=True,
+    )
+
+
+def build_cabinet_keyboard(profile: dict[str, Any] | None) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = [
+        [InlineKeyboardButton(text="⚙️ Настроить радар", callback_data="rad:start")]
+    ]
+    if profile:
+        if profile.get("radar_active"):
+            rows.append([InlineKeyboardButton(text="⏸ Пауза радара", callback_data="rad:pause")])
+        else:
+            rows.append([InlineKeyboardButton(text="▶️ Включить радар", callback_data="rad:resume")])
+    rows.append([InlineKeyboardButton(text="🚲 Открыть каталог", url=CHANNEL_CTA_URL)])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_radar_step2_keyboard(session: dict[str, Any]) -> InlineKeyboardMarkup:
+    selected_types = set(session.get("bike_types") or [])
+    selected_tasks = set(session.get("tasks") or [])
+    buttons: list[InlineKeyboardButton] = []
+
+    for code, canonical, label in RADAR_CLASS_OPTIONS:
+        mark = "✅" if canonical in selected_types else "⬜"
+        buttons.append(InlineKeyboardButton(text=f"{mark} {label}", callback_data=f"rad:cls:{code}"))
+    for code, canonical, label in RADAR_TASK_OPTIONS:
+        mark = "✅" if canonical in selected_tasks else "⬜"
+        buttons.append(InlineKeyboardButton(text=f"{mark} {label}", callback_data=f"rad:tsk:{code}"))
+
+    rows = [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
+    rows.append(
+        [
+            InlineKeyboardButton(text="✅ Готово", callback_data="rad:step3"),
+            InlineKeyboardButton(text="❌ Отмена", callback_data="rad:cancel"),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_radar_step3_keyboard() -> InlineKeyboardMarkup:
+    budget_buttons = [
+        InlineKeyboardButton(text=label, callback_data=f"rad:bdg:{code}")
+        for code, _, label in RADAR_BUDGET_OPTIONS
+    ]
+    rows = [budget_buttons[i : i + 2] for i in range(0, len(budget_buttons), 2)]
+    rows.append(
+        [
+            InlineKeyboardButton(text="⬅️ Назад", callback_data="rad:step2"),
+            InlineKeyboardButton(text="❌ Отмена", callback_data="rad:cancel"),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_radar_step4_keyboard(session: dict[str, Any]) -> InlineKeyboardMarkup:
+    carbon_mark = "✅" if session.get("only_carbon") else "⬜"
+    elec_mark = "✅" if session.get("only_electronic") else "⬜"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"{carbon_mark} Только карбон", callback_data="rad:flg:carbon")],
+            [InlineKeyboardButton(text=f"{elec_mark} Только электроника", callback_data="rad:flg:electronic")],
+            [
+                InlineKeyboardButton(text="✅ Сохранить", callback_data="rad:save"),
+                InlineKeyboardButton(text="⬅️ Назад", callback_data="rad:step3"),
+            ],
+        ]
+    )
+
+
+def build_radar_notification_keyboard(post_link: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="👀 Открыть пост", url=post_link),
+                InlineKeyboardButton(text="💬 Написать @Piti4", url=PITI4_URL),
+            ],
+            [InlineKeyboardButton(text="⏸ Пауза радара", callback_data="rad:pause")],
+        ]
+    )
+
+
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
 
 
+async def _send_cabinet(chat_id: int, user_id: int, edit_message: types.Message | None = None) -> None:
+    """Открывает или обновляет экран «👤 Мой кабинет»."""
+    profile: dict[str, Any] | None = None
+    if is_supabase_configured():
+        try:
+            profile = await asyncio.to_thread(get_user_profile, user_id)
+        except Exception as e:
+            print(f"[WARN] Не удалось загрузить профиль {user_id} из Supabase: {e}")
+
+    text = format_cabinet_text(profile)
+    keyboard = build_cabinet_keyboard(profile)
+    if edit_message is not None:
+        try:
+            await edit_message.edit_text(text, parse_mode="HTML", reply_markup=keyboard)
+            return
+        except Exception:
+            pass
+    await bot.send_message(chat_id=chat_id, text=text, parse_mode="HTML", reply_markup=keyboard)
+
+
+async def _start_radar_wizard(chat_id: int, user: types.User | None) -> None:
+    """Запускает 4-шаговую анкету «Вело-радар» (Шаг 1: ввод роста)."""
+    if not user:
+        return
+    if not is_supabase_configured():
+        await bot.send_message(
+            chat_id=chat_id,
+            text="⚠️ «Вело-радар» временно недоступен — хранилище профилей не подключено.",
+        )
+        return
+
+    existing: dict[str, Any] | None = None
+    try:
+        existing = await asyncio.to_thread(get_user_profile, user.id)
+    except Exception as e:
+        print(f"[WARN] Не удалось загрузить текущий профиль {user.id}: {e}")
+
+    _radar_sessions[user.id] = {
+        "step": "height",
+        "telegram_id": user.id,
+        "username": getattr(user, "username", None),
+        "first_name": getattr(user, "first_name", None),
+        "height_cm": existing.get("height_cm") if existing else None,
+        "bike_types": list(existing.get("bike_types") or []) if existing else [],
+        "tasks": list(existing.get("tasks") or []) if existing else [],
+        "budget_max": existing.get("budget_max") if existing else None,
+        "only_carbon": bool(existing.get("only_carbon", False)) if existing else False,
+        "only_electronic": bool(existing.get("only_electronic", False)) if existing else False,
+        "marketing_opt_in": bool(existing.get("marketing_opt_in", True)) if existing else True,
+    }
+
+    current_hint = (
+        f"\nТекущий сохранённый рост: <b>{existing['height_cm']} см</b>."
+        if existing and existing.get("height_cm")
+        else ""
+    )
+    await bot.send_message(
+        chat_id=chat_id,
+        text=(
+            "📡 <b>Вело-радар — Шаг 1 из 4</b>\n\n"
+            "Напиши свой рост в сантиметрах числом (например, <code>178</code>).\n"
+            f"Допустимый диапазон: от 140 до 215 см.{current_hint}"
+        ),
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data="rad:cancel")]]
+        ),
+    )
+
+
+async def _handle_radar_height_input(message: types.Message) -> None:
+    """Обрабатывает ввод роста (Шаг 1 анкеты «Вело-радар») и переходит к Шагу 2."""
+    user = message.from_user
+    if not user:
+        return
+    session = _radar_sessions.get(user.id)
+    if not session or session.get("step") != "height":
+        return
+
+    height_cm = parse_height_input(message.text or "")
+    if height_cm is None:
+        await message.answer(
+            "⚠️ Введи рост целым числом от <b>140</b> до <b>215</b> см (например, <code>178</code>).",
+            parse_mode="HTML",
+        )
+        return
+
+    session["height_cm"] = height_cm
+    session["step"] = "classes"
+    await message.answer(
+        f"📡 <b>Вело-радар — Шаг 2 из 4</b>\n"
+        f"Рост: <b>{height_cm} см</b>\n\n"
+        "Выбери интересующие классы байка и задачи (можно несколько, либо сразу нажми «✅ Готово» — тогда подойдёт любой класс):",
+        parse_mode="HTML",
+        reply_markup=build_radar_step2_keyboard(session),
+    )
+
+
 @dp.message(Command("ping", "start"))
 async def cmd_ping(message: types.Message):
+    payload = _extract_command_payload(message.text)
+    if payload.lower() == "radar":
+        await _start_radar_wizard(message.chat.id, message.from_user)
+        return
+
     if message.from_user and message.from_user.id == ADMIN_ID:
         await message.answer(
             "🟢 Помощник Life Ride Life на связи.\n"
             "• Перешли пост или альбом с велосипедом (OpenCycle) — подготовлю карточку для канала, затем можно сразу прислать готовое фото на замену.\n"
             "• /queue — очередь отложенных публикаций.\n"
+            "• /demand — аналитика живого спроса по «Вело-радару».\n"
+            "• /cabinet — личный кабинет и настройка «Вело-радара».\n"
             "• Отправь файл документом — залью в репозиторий GitHub.\n"
-            "• Отправь /test_calc — протестировать микровиджет давления (Bot API 10.4)."
+            "• Отправь /test_calc — протестировать микровиджет давления (Bot API 10.4).",
+            reply_markup=_build_main_reply_keyboard(),
         )
     else:
         await message.answer(
-            "👋 Привет! Нажми кнопку «Каталог» ниже, чтобы подобрать велосипед или комплектующие в Life Ride Life.\n"
-            "• /calc — калькулятор давления в шинах"
+            "👋 Привет! Я помощник Life Ride Life.\n"
+            "• Нажми «👤 Мой кабинет» ниже, чтобы настроить «Вело-радар» — я подберу байки из наличия и первым пришлю новые варианты под твои параметры.\n"
+            "• /cabinet — открыть личный кабинет\n"
+            "• /calc — калькулятор давления в шинах",
+            reply_markup=_build_main_reply_keyboard(),
         )
+
+
+@dp.message(Command("cabinet"))
+@dp.message(F.text == CABINET_BUTTON_TEXT)
+async def cmd_cabinet(message: types.Message):
+    """Открывает экран «👤 Мой кабинет»."""
+    if not message.from_user:
+        return
+    await _send_cabinet(message.chat.id, message.from_user.id)
+
+
+@dp.message(Command("demand"))
+async def cmd_demand(message: types.Message):
+    """Показывает сводку живого спроса по активным профилям «Вело-радара» (строго для администратора)."""
+    if not message.from_user or message.from_user.id != ADMIN_ID:
+        return
+
+    if not is_supabase_configured():
+        await message.answer(
+            "⚠️ Supabase не настроен: задай переменные окружения "
+            "<code>SUPABASE_URL</code> и <code>SUPABASE_KEY</code>.",
+            parse_mode="HTML",
+        )
+        return
+
+    try:
+        profiles = await asyncio.to_thread(list_active_radar_profiles)
+    except Exception as e:
+        await message.answer(
+            f"❌ Не удалось загрузить аналитику спроса из Supabase:\n<code>{html.escape(str(e)[:400])}</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    await message.answer(build_demand_report(profiles), parse_mode="HTML")
 
 
 @dp.message(Command("test_calc", "calc"))
@@ -538,14 +814,22 @@ async def handle_admin_photo(message: types.Message):
 
 @dp.message(F.text)
 async def handle_admin_draft_edit(message: types.Message):
-    """Обрабатывает ответ администратора в режиме «✏️ Править текст/цену»."""
-    if not message.from_user or message.from_user.id != ADMIN_ID:
+    """Обрабатывает ввод роста в анкете «Вело-радар» и ответ администратора в режиме «✏️ Править текст/цену»."""
+    if not message.from_user:
         return
     if _is_forwarded_message(message):
         return
 
     raw_text = (message.text or "").strip()
     if not raw_text or raw_text.startswith("/"):
+        return
+
+    radar_session = _radar_sessions.get(message.from_user.id)
+    if radar_session and radar_session.get("step") == "height":
+        await _handle_radar_height_input(message)
+        return
+
+    if message.from_user.id != ADMIN_ID:
         return
 
     draft_id = _admin_editing_draft_id.get(ADMIN_ID)
@@ -652,6 +936,85 @@ def _render_queue_view(posts: list[dict[str, Any]]) -> tuple[str, InlineKeyboard
     return "\n".join(lines), keyboard
 
 
+def _extract_post_meta_from_scheduled_row(row: dict[str, Any], caption_html: str) -> dict[str, Any]:
+    """Собирает метаданные поста из колонок lrl_scheduled_posts с fallback на парсинг caption_html."""
+    meta: dict[str, Any] = {
+        "height_min": row.get("height_min"),
+        "height_max": row.get("height_max"),
+        "price_rub": row.get("price_rub"),
+        "bike_type": row.get("bike_type"),
+        "is_electronic": row.get("is_electronic"),
+        "is_carbon": row.get("is_carbon"),
+    }
+    if (
+        meta["height_min"] is None
+        or meta["price_rub"] is None
+        or not meta["bike_type"]
+        or meta["is_electronic"] is None
+        or meta["is_carbon"] is None
+    ):
+        parsed = sync_metadata_from_caption({}, caption_html)
+        for key in ("height_min", "height_max", "price_rub", "bike_type", "is_electronic", "is_carbon"):
+            if meta.get(key) is None:
+                meta[key] = parsed.get(key)
+    return meta
+
+
+async def notify_matching_radar_users(
+    post_meta: dict[str, Any],
+    title: str,
+    post_link: str,
+) -> dict[str, int]:
+    """Точечно рассылает уведомление пользователям с активным «Вело-радаром», чей профиль совпал с постом."""
+    stats = {"matched": 0, "sent": 0, "blocked": 0, "errors": 0}
+    if not is_supabase_configured():
+        return stats
+
+    try:
+        profiles = await asyncio.to_thread(list_active_radar_profiles)
+    except Exception as e:
+        print(f"[WARN] Не удалось загрузить активные профили «Вело-радара»: {e}")
+        return stats
+
+    matched_profiles = [
+        prof for prof in profiles if match_post_to_profile(prof, post_meta, require_active=True)
+    ]
+    stats["matched"] = len(matched_profiles)
+    if not matched_profiles:
+        return stats
+
+    keyboard = build_radar_notification_keyboard(post_link)
+    for idx, prof in enumerate(matched_profiles):
+        tg_id = prof.get("telegram_id")
+        if not tg_id:
+            continue
+        text = format_radar_match_notification(prof, post_meta, title, post_link)
+        try:
+            await bot.send_message(
+                chat_id=int(tg_id),
+                text=text,
+                parse_mode="HTML",
+                reply_markup=keyboard,
+                disable_web_page_preview=False,
+            )
+            stats["sent"] += 1
+        except Exception as send_err:
+            if is_telegram_forbidden_error(send_err):
+                stats["blocked"] += 1
+                try:
+                    await asyncio.to_thread(mark_user_blocked, int(tg_id))
+                except Exception as db_err:
+                    print(f"[WARN] Не удалось пометить is_blocked=true для {tg_id}: {db_err}")
+            else:
+                stats["errors"] += 1
+                print(f"[WARN] Ошибка отправки радар-уведомления пользователю {tg_id}: {send_err}")
+
+        if idx + 1 < len(matched_profiles):
+            await asyncio.sleep(RADAR_NOTIFY_DELAY_SECONDS)
+
+    return stats
+
+
 async def _publish_scheduled_post(post: dict[str, Any]) -> tuple[bool, str]:
     """Публикует одну отложенную запись в канал @LifeRideLife, защищаясь от двойной отправки."""
     post_id = str(post["id"])
@@ -688,6 +1051,15 @@ async def _publish_scheduled_post(post: dict[str, Any]) -> tuple[bool, str]:
 
             channel_slug = CHANNEL_ID.lstrip("@")
             post_link = f"https://t.me/{channel_slug}/{sent.message_id}"
+
+            post_meta = _extract_post_meta_from_scheduled_row(fresh, caption_html)
+            radar_stats = await notify_matching_radar_users(post_meta, title, post_link)
+            radar_line = (
+                f"\n📡 Вело-радар: уведомлено {radar_stats['sent']} из {radar_stats['matched']}"
+                if radar_stats["matched"] > 0
+                else ""
+            )
+
             wf_icon = "✅" if wf_ok else "⚠️"
             try:
                 await bot.send_message(
@@ -697,6 +1069,7 @@ async def _publish_scheduled_post(post: dict[str, Any]) -> tuple[bool, str]:
                         f"🚲 {html.escape(title)}\n"
                         f"🔗 {post_link}\n"
                         f"{wf_icon} Mini App: {html.escape(wf_msg)}"
+                        f"{radar_line}"
                     ),
                     parse_mode="HTML",
                     disable_web_page_preview=True,
@@ -746,6 +1119,264 @@ async def _scheduled_publisher_loop() -> None:
             print(f"[WARN] Ошибка цикла планировщика публикаций: {e}")
 
         await asyncio.sleep(SCHEDULER_INTERVAL_SECONDS)
+
+
+@dp.callback_query(F.data.startswith("rad:"))
+async def handle_radar_callback(callback: types.CallbackQuery):
+    """Обрабатывает кнопки Личного кабинета и 4-шаговой анкеты «Вело-радар»."""
+    user = callback.from_user
+    if not user:
+        return
+    user_id = user.id
+    chat_id = callback.message.chat.id if callback.message else user_id
+    parts = (callback.data or "").split(":")
+    action = parts[1] if len(parts) > 1 else ""
+    value = parts[2] if len(parts) > 2 else ""
+
+    if action == "cab":
+        await callback.answer()
+        await _send_cabinet(chat_id, user_id, edit_message=callback.message)
+        return
+
+    if action == "start":
+        await callback.answer("Запускаю настройку «Вело-радара»")
+        await _start_radar_wizard(chat_id, user)
+        return
+
+    if action == "cancel":
+        _radar_sessions.pop(user_id, None)
+        await callback.answer("Настройка отменена")
+        if callback.message:
+            try:
+                await callback.message.edit_text("↩️ Настройка «Вело-радара» отменена.")
+                return
+            except Exception:
+                pass
+        await bot.send_message(chat_id=chat_id, text="↩️ Настройка «Вело-радара» отменена.")
+        return
+
+    if action in ("pause", "resume"):
+        if not is_supabase_configured():
+            await callback.answer("Хранилище профилей временно недоступно.", show_alert=True)
+            return
+        new_active = action == "resume"
+        try:
+            await asyncio.to_thread(set_radar_active, user_id, new_active)
+        except Exception as e:
+            await callback.answer(f"Ошибка сохранения: {str(e)[:120]}", show_alert=True)
+            return
+
+        msg_text = getattr(callback.message, "text", "") or ""
+        if new_active:
+            await callback.answer("▶️ Вело-радар включён!")
+            await _send_cabinet(chat_id, user_id, edit_message=callback.message)
+        else:
+            await callback.answer("⏸ Вело-радар поставлен на паузу")
+            if "Мой кабинет" in msg_text:
+                await _send_cabinet(chat_id, user_id, edit_message=callback.message)
+            else:
+                if callback.message:
+                    try:
+                        await callback.message.edit_reply_markup(reply_markup=None)
+                    except Exception:
+                        pass
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text="⏸ «Вело-радар» поставлен на паузу. Включить его обратно можно в разделе «👤 Мой кабинет».",
+                )
+        return
+
+    session = _radar_sessions.get(user_id)
+    if not session:
+        await callback.answer("Сессия настройки устарела — нажми «⚙️ Настроить радар».", show_alert=True)
+        return
+
+    if action == "cls":
+        canonical = CLASS_CODE_TO_VALUE.get(value)
+        if canonical:
+            selected = list(session.get("bike_types") or [])
+            if canonical in selected:
+                selected.remove(canonical)
+            else:
+                selected.append(canonical)
+            session["bike_types"] = selected
+        await callback.answer()
+        if callback.message:
+            try:
+                await callback.message.edit_reply_markup(reply_markup=build_radar_step2_keyboard(session))
+            except Exception:
+                pass
+        return
+
+    if action == "tsk":
+        canonical = TASK_CODE_TO_VALUE.get(value)
+        if canonical:
+            selected = list(session.get("tasks") or [])
+            if canonical in selected:
+                selected.remove(canonical)
+            else:
+                selected.append(canonical)
+            session["tasks"] = selected
+        await callback.answer()
+        if callback.message:
+            try:
+                await callback.message.edit_reply_markup(reply_markup=build_radar_step2_keyboard(session))
+            except Exception:
+                pass
+        return
+
+    if action == "step2":
+        session["step"] = "classes"
+        await callback.answer()
+        step2_text = (
+            f"📡 <b>Вело-радар — Шаг 2 из 4</b>\n"
+            f"Рост: <b>{session.get('height_cm')} см</b>\n\n"
+            "Выбери интересующие классы байка и задачи (можно несколько, либо сразу нажми «✅ Готово» — тогда подойдёт любой класс):"
+        )
+        if callback.message:
+            try:
+                await callback.message.edit_text(
+                    step2_text,
+                    parse_mode="HTML",
+                    reply_markup=build_radar_step2_keyboard(session),
+                )
+                return
+            except Exception:
+                pass
+        await bot.send_message(
+            chat_id=chat_id,
+            text=step2_text,
+            parse_mode="HTML",
+            reply_markup=build_radar_step2_keyboard(session),
+        )
+        return
+
+    if action == "step3":
+        session["step"] = "budget"
+        await callback.answer()
+        step3_text = (
+            "📡 <b>Вело-радар — Шаг 3 из 4</b>\n\n"
+            "Выбери ориентировочный бюджет (помощник также учтёт интересные варианты чуть выше порога до +10%):"
+        )
+        if callback.message:
+            try:
+                await callback.message.edit_text(
+                    step3_text,
+                    parse_mode="HTML",
+                    reply_markup=build_radar_step3_keyboard(),
+                )
+                return
+            except Exception:
+                pass
+        await bot.send_message(
+            chat_id=chat_id,
+            text=step3_text,
+            parse_mode="HTML",
+            reply_markup=build_radar_step3_keyboard(),
+        )
+        return
+
+    if action == "bdg":
+        session["budget_max"] = None if value == "none" else int(value)
+        session["step"] = "prefs"
+        await callback.answer()
+        step4_text = (
+            "📡 <b>Вело-радар — Шаг 4 из 4</b>\n\n"
+            "Отметь дополнительные пожелания (необязательно) и нажми «✅ Сохранить»:"
+        )
+        if callback.message:
+            try:
+                await callback.message.edit_text(
+                    step4_text,
+                    parse_mode="HTML",
+                    reply_markup=build_radar_step4_keyboard(session),
+                )
+                return
+            except Exception:
+                pass
+        await bot.send_message(
+            chat_id=chat_id,
+            text=step4_text,
+            parse_mode="HTML",
+            reply_markup=build_radar_step4_keyboard(session),
+        )
+        return
+
+    if action == "flg":
+        if value == "carbon":
+            session["only_carbon"] = not bool(session.get("only_carbon"))
+        elif value == "electronic":
+            session["only_electronic"] = not bool(session.get("only_electronic"))
+        await callback.answer()
+        if callback.message:
+            try:
+                await callback.message.edit_reply_markup(reply_markup=build_radar_step4_keyboard(session))
+            except Exception:
+                pass
+        return
+
+    if action == "save":
+        if not is_supabase_configured():
+            await callback.answer("Хранилище профилей временно недоступно.", show_alert=True)
+            return
+        await callback.answer("Сохраняю профиль и ищу варианты из наличия...")
+
+        profile_payload = {
+            "telegram_id": user_id,
+            "username": getattr(user, "username", None),
+            "first_name": getattr(user, "first_name", None),
+            "height_cm": session.get("height_cm"),
+            "budget_max": session.get("budget_max"),
+            "bike_types": session.get("bike_types") or [],
+            "tasks": session.get("tasks") or [],
+            "only_carbon": bool(session.get("only_carbon", False)),
+            "only_electronic": bool(session.get("only_electronic", False)),
+            "radar_active": True,
+            "marketing_opt_in": bool(session.get("marketing_opt_in", True)),
+            "is_blocked": False,
+        }
+        try:
+            saved_profile = await asyncio.to_thread(upsert_user_profile, profile_payload)
+        except Exception as e:
+            await bot.send_message(
+                chat_id=chat_id,
+                text=f"❌ Не удалось сохранить профиль «Вело-радара»:\n<code>{html.escape(str(e)[:400])}</code>",
+                parse_mode="HTML",
+            )
+            return
+
+        _radar_sessions.pop(user_id, None)
+        catalog_items = await asyncio.to_thread(_load_catalog_items_list)
+        matched_bikes = find_matching_catalog_bikes(saved_profile, catalog_items, limit=3)
+
+        result_text = format_instant_matches_text(matched_bikes)
+        result_kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="👤 Мой кабинет", callback_data="rad:cab")],
+                [InlineKeyboardButton(text="🚲 Открыть каталог", url=CHANNEL_CTA_URL)],
+            ]
+        )
+        if callback.message:
+            try:
+                await callback.message.edit_text(
+                    result_text,
+                    parse_mode="HTML",
+                    reply_markup=result_kb,
+                    disable_web_page_preview=True,
+                )
+                return
+            except Exception:
+                pass
+        await bot.send_message(
+            chat_id=chat_id,
+            text=result_text,
+            parse_mode="HTML",
+            reply_markup=result_kb,
+            disable_web_page_preview=True,
+        )
+        return
+
+    await callback.answer("Неизвестное действие.", show_alert=True)
 
 
 @dp.callback_query(F.data.startswith("q:"))
@@ -855,6 +1486,21 @@ async def handle_opencycle_callback(callback: types.CallbackQuery):
             wf_ok, wf_msg = await asyncio.to_thread(trigger_catalog_update_workflow)
             channel_slug = CHANNEL_ID.lstrip("@")
             post_link = f"https://t.me/{channel_slug}/{sent.message_id}"
+
+            title = _extract_short_draft_title(draft)
+            base_metadata = draft.get("metadata") or extract_bike_metadata(
+                draft.get("parsed_data") or {},
+                draft.get("source_text", ""),
+            )
+            post_meta = sync_metadata_from_caption(base_metadata, draft["caption"])
+            draft["metadata"] = post_meta
+            radar_stats = await notify_matching_radar_users(post_meta, title, post_link)
+            radar_line = (
+                f"\n📡 Вело-радар: уведомлено {radar_stats['sent']} из {radar_stats['matched']}"
+                if radar_stats["matched"] > 0
+                else ""
+            )
+
             wf_icon = "✅" if wf_ok else "⚠️"
             await bot.send_message(
                 chat_id=draft["chat_id"],
@@ -862,6 +1508,7 @@ async def handle_opencycle_callback(callback: types.CallbackQuery):
                     f"✅ Пост опубликован в канале Life Ride Life!\n"
                     f"🔗 {post_link}\n"
                     f"{wf_icon} Mini App: {wf_msg}"
+                    f"{radar_line}"
                 ),
                 disable_web_page_preview=True,
             )
