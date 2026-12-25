@@ -504,9 +504,13 @@ class TestRadarNotificationAnd403Handling(unittest.TestCase):
             self.assertIs(saved_payloads[0]["only_carbon"], True)
             self.assertNotIn(555, ib._radar_sessions)
 
-            # Проверяем отображение inseam_cm в /cabinet (если заполнен через Mini App)
+            # Проверяем отображение inseam_cm и нового текста клубного сертификата в /cabinet
             cab_with_inseam = rp.format_cabinet_text({**saved_payloads[0], "inseam_cm": 82})
             self.assertIn("Инсим: <b>82 см</b>", cab_with_inseam)
+            self.assertIn(
+                "🔒 Разблокируется при покупке велосипеда — даёт право скидок на кемпы и продукцию Abhaz Band, а также дружеских клубов и магазинов.",
+                cab_with_inseam,
+            )
             cab_without_inseam = rp.format_cabinet_text(saved_payloads[0])
             self.assertNotIn("Инсим:", cab_without_inseam)
 

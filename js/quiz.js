@@ -26,7 +26,8 @@
     onlyElectronic: false,
     isSaving: false,
     saveStatus: null, // null | 'success' | 'error'
-    saveMessage: ''
+    saveMessage: '',
+    matchedCount: null
   };
 
   // Расчет параметров геометрии, класса и бюджета
@@ -367,6 +368,11 @@
         ? '⏳ Сохраняю в Вело-радар...'
         : (quizState.saveStatus === 'success' ? '✅ Сохранено в Вело-радар' : '🔔 Сохранить в Вело-радар');
 
+      const showMatchesBtnLabel =
+        quizState.saveStatus === 'success' && typeof quizState.matchedCount === 'number' && quizState.matchedCount > 0
+          ? `🔍 Показать подходящие в наличии (${quizState.matchedCount})`
+          : '🔍 Показать подходящие в наличии';
+
       container.innerHTML = `
         <div style="background: rgba(36, 161, 222, 0.1); border: 1px solid rgba(36, 161, 222, 0.3); border-radius: 12px; padding: 14px; margin-bottom: 16px; font-size: 13px; line-height: 1.5;">
           <div style="font-weight: 700; color: #24a1de; margin-bottom: 8px; font-size: 14px;">📋 Твое персональное резюме:</div>
@@ -382,8 +388,8 @@
 
           ${saveFeedbackHtml}
 
-          <button onclick="quizApplyFilters('${fit.sizeTag}', '${fit.classTag}', '${fit.budgetTag}')" style="padding: 12px; border-radius: 10px; background: rgba(255,255,255,0.12); border: 1px solid rgba(255,255,255,0.2); color: #fff; font-weight: 600; cursor: pointer;">
-            🔍 Показать подходящие в наличии
+          <button id="quiz-show-matches-btn" onclick="quizApplyFilters('${fit.sizeTag}', '${fit.classTag}', '${fit.budgetTag}')" style="padding: 12px; border-radius: 10px; background: rgba(255,255,255,0.12); border: 1px solid rgba(255,255,255,0.2); color: #fff; font-weight: 600; cursor: pointer;">
+            ${showMatchesBtnLabel}
           </button>
           
           <button onclick="quizSendToTg('${encodeURIComponent(fullSummary)}')" style="padding: 12px; border-radius: 10px; background: #24a1de; color: #fff; font-weight: 700; border: none; cursor: pointer; text-align: center;">
@@ -442,6 +448,7 @@
     quizState.isSaving = false;
     quizState.saveStatus = null;
     quizState.saveMessage = '';
+    quizState.matchedCount = null;
     renderStep();
     const modal = document.getElementById('lrl-quiz-modal');
     if (modal) modal.style.display = 'flex';
@@ -460,6 +467,7 @@
   window.quizPrev = function () {
     quizState.saveStatus = null;
     quizState.saveMessage = '';
+    quizState.matchedCount = null;
     quizState.step--;
     renderStep();
   };
@@ -467,6 +475,7 @@
   window.quizFinish = function () {
     quizState.saveStatus = null;
     quizState.saveMessage = '';
+    quizState.matchedCount = null;
     quizState.step = 5;
     renderStep();
   };
@@ -516,6 +525,7 @@
     quizState.isSaving = true;
     quizState.saveStatus = null;
     quizState.saveMessage = '';
+    quizState.matchedCount = null;
     renderStep();
 
     const payload = mapQuizStateToProfile(quizState);
@@ -557,8 +567,19 @@
         }
       }
 
+      const savedProfile = (data && data.profile) || payload;
+      const matchCount = typeof window.countMatchingInStockBikes === 'function'
+        ? window.countMatchingInStockBikes(savedProfile)
+        : 0;
+
+      quizState.matchedCount = matchCount;
       quizState.saveStatus = 'success';
-      quizState.saveMessage = '✅ Сохранено! Помощник пришлёт уведомление, как только появится подходящий байк';
+      if (matchCount > 0) {
+        quizState.saveMessage = `✅ Сохранено! Прямо сейчас в наличии есть ${matchCount} подходящих вариантов — посмотри их ниже. Если не устроят, помощник пришлёт уведомление при поступлении новых байков под твои параметры.`;
+      } else {
+        quizState.saveMessage = '✅ Сохранено! Прямо сейчас точных вариантов в наличии нет, но помощник пришлёт уведомление первым, как только поступит байк под твои параметры.';
+      }
+
       if (data && data.profile && typeof window.updateCabinetProfileFromSave === 'function') {
         window.updateCabinetProfileFromSave(data.profile);
       }

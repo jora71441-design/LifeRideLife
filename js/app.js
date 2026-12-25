@@ -236,10 +236,23 @@ function getStartParam() {
   return '';
 }
 
-function handleStartParamNavigation(startParam) {
-  if (!startParam || hasHandledDeepLink) return false;
+const START_PARAM_CATEGORY_MAP = {
+  bikes: 'bikes',
+  kits: 'upgrade_kits',
+  upgrade_kits: 'upgrade_kits',
+  parts: 'components',
+  components: 'components',
+  cabinet: 'cabinet',
+  reviews: 'reviews',
+  guides: 'guides',
+  winspace: 'winspace'
+};
 
-  if (startParam === 'filter') {
+function handleStartParamNavigation(startParam) {
+  const normalized = String(startParam || '').trim().toLowerCase();
+  if (!normalized || hasHandledDeepLink) return false;
+
+  if (normalized === 'filter') {
     hasHandledDeepLink = true;
     setCategory('bikes');
     setTimeout(() => {
@@ -251,7 +264,7 @@ function handleStartParamNavigation(startParam) {
     return true;
   }
 
-  if (startParam === 'calculator') {
+  if (normalized === 'calculator') {
     hasHandledDeepLink = true;
     setCategory('guides');
     setTimeout(() => {
@@ -261,9 +274,9 @@ function handleStartParamNavigation(startParam) {
     return true;
   }
 
-  if (['bikes', 'cabinet', 'upgrade_kits', 'components', 'guides', 'reviews', 'winspace'].includes(startParam)) {
+  if (Object.prototype.hasOwnProperty.call(START_PARAM_CATEGORY_MAP, normalized)) {
     hasHandledDeepLink = true;
-    setCategory(startParam);
+    setCategory(START_PARAM_CATEGORY_MAP[normalized]);
     return true;
   }
 
@@ -390,7 +403,7 @@ function renderCabinetView() {
         <h3 class="cabinet-card-title">🎁 Клубный сертификат Abhaz Band</h3>
       </div>
       <p class="cabinet-card-desc">
-        Доступен при покупке — бонусы и плюшки от клуба и партнёров.
+        🔒 Разблокируется при покупке велосипеда — даёт право скидок на кемпы и продукцию Abhaz Band, а также дружеских клубов и магазинов.
       </p>
     </div>
   `;
@@ -666,6 +679,176 @@ function applyCabinetProfileToCatalog(profileArg) {
   }
 }
 
+// === КЛИЕНТСКИЙ МАТЧИНГ ПРОФИЛЯ ПО КАТАЛОГУ products.json (ИЗ НАЛИЧИЯ) ===
+
+const ELECTRONIC_MATCH_RE = /(?:#электро|\b(?:di2|axs|etap|eps|wheeltop|eds|l-?twoo\s*e(?:rx|gr)|erx|egr|электро(?:нн\w*)?|electronic)\b)/i;
+const NON_CARBON_MATCH_RE = /\b(?:алюмин\w*|аллюмин\w*|alloy|alumin\w*|aluxx|smartform|caad|хромол\w*|cr-?mo|chromoly|сталь\w*|steel|титан\w*|titanium)\b/i;
+const CARBON_MATCH_RE = /\b(?:карбон\w*|carbon|composite|oclv|fact\s*\d+r?|toray\w*|t700|t800|t1000|t1100|hmf|hmx|cf\s*slx?|cfr)\b/i;
+const TOURING_MATCH_RE = /\b(?:туринг\w*|touring|байкпакинг\w*|bikepack\w*|disc\s*trucker|kona\s*sutra|hobootleg|bridge\s*club|four\s*corners)\b/i;
+
+function extractCatalogItemMeta(post) {
+  const title = String(post?.title || '');
+  const rawText = String(post?.rawText || '');
+  const tagsLower = (post?.tags || []).map(t => String(t).toLowerCase());
+  const rawLower = rawText.toLowerCase();
+  const combined = `${title}\n${rawText}`;
+
+  let cat = String(post?.category || 'bikes').toLowerCase();
+  const isReview = tagsLower.some(t => t.includes('отзыв')) || rawLower.includes('#отзыв');
+  const isGuide =
+    tagsLower.some(t => t.includes('полезное') || t.includes('гайд')) ||
+    rawLower.includes('#полезное') ||
+    rawLower.includes('#гайд');
+  if (isReview) cat = 'reviews';
+  else if (isGuide) cat = 'guides';
+  else if (cat === 'reviews' || cat === 'guides') cat = 'bikes';
+
+  const inStock =
+    tagsLower.includes('#вналичии') ||
+    (rawLower.includes('в наличии') && !tagsLower.includes('#подзаказ') && !tagsLower.includes('#подвыкуп'));
+
+  let heightMin = null;
+  let heightMax = null;
+  const hMatch = combined.match(/(?:на\s+рост:?|рост:?)\s*(\d{3})\s*[-–—]\s*(\d{3})/i);
+  if (hMatch) {
+    const lo = parseInt(hMatch[1], 10);
+    const hi = parseInt(hMatch[2], 10);
+    heightMin = Math.min(lo, hi);
+    heightMax = Math.max(lo, hi);
+  } else {
+    const ranges = [];
+    for (const tag of tagsLower) {
+      const bm = tag.match(/^#(\d{3})_(\d{3})cm$/);
+      if (bm) ranges.push([parseInt(bm[1], 10), parseInt(bm[2], 10)]);
+    }
+    if (ranges.length > 0) {
+      heightMin = Math.min(...ranges.map(r => r[0]));
+      heightMax = Math.max(...ranges.map(r => r[1]));
+    }
+  }
+
+  let priceRub = null;
+  const priceField = String(post?.price || '');
+  if (priceField && !priceField.toLowerCase().includes('запрос')) {
+    const digits = priceField.replace(/[^\d]/g, '');
+    if (digits) {
+      const val = parseInt(digits, 10);
+      if (val >= 10000 && val <= 10000000) priceRub = val;
+    }
+  }
+  if (priceRub === null) {
+    const pLine = rawText.match(/💰\s*Цена:\s*(\d{1,3}(?:[\s\u00a0.]\d{3})+|\d{5,7})/i);
+    if (pLine) {
+      const digits = pLine[1].replace(/[^\d]/g, '');
+      if (digits) priceRub = parseInt(digits, 10);
+    }
+  }
+
+  const bikeTypes = new Set();
+  for (const tag of tagsLower) {
+    if (CLASS_TAGS.has(tag)) bikeTypes.add(tag.slice(1));
+  }
+  if (TOURING_MATCH_RE.test(combined)) bikeTypes.add('туринг');
+  if (bikeTypes.size === 0) {
+    const titleLower = title.toLowerCase();
+    if (titleLower.includes('гравел') || titleLower.includes('гравий')) bikeTypes.add('гравел');
+    else if (titleLower.includes('аэро')) bikeTypes.add('аэрошоссер');
+    else if (titleLower.includes('гоночный') && titleLower.includes('эндуранс')) bikeTypes.add('гоночныйэндуранс');
+    else if (titleLower.includes('эндуранс') || titleLower.includes('эндюранс')) bikeTypes.add('эндуранс');
+    else if (titleLower.includes('кросс') || titleLower.includes('циклокросс')) bikeTypes.add('кроссач');
+    else if (titleLower.includes('шосс')) bikeTypes.add('шоссер');
+  }
+
+  const isElectronic = ELECTRONIC_MATCH_RE.test(`${rawText} ${tagsLower.join(' ')}`);
+
+  const frameMatch = rawText.match(/[–—-]\s*фреймсет:\s*([^\n;]+)/i);
+  const frameText = `${title} ${frameMatch ? frameMatch[1] : ''}`.replace(
+    /карбонов\w*\s+вилк\w*|carbon\s+fork/gi,
+    ' '
+  );
+  let isCarbon = false;
+  if (NON_CARBON_MATCH_RE.test(frameText)) {
+    isCarbon = false;
+  } else if (CARBON_MATCH_RE.test(frameText) || tagsLower.includes('#карбон') || tagsLower.includes('#carbon')) {
+    isCarbon = true;
+  }
+
+  return {
+    category: cat,
+    inStock,
+    heightMin,
+    heightMax,
+    priceRub,
+    bikeTypes,
+    isElectronic,
+    isCarbon
+  };
+}
+
+function matchCatalogPostToProfile(post, profile) {
+  if (!post || !profile) return false;
+  const meta = extractCatalogItemMeta(post);
+  if (meta.category !== 'bikes' || !meta.inStock) return false;
+
+  // 1. Рост (±2 см)
+  const userHeight = profile.height_cm != null ? Number(profile.height_cm) : null;
+  if (userHeight && (meta.heightMin !== null || meta.heightMax !== null)) {
+    if (meta.heightMin !== null && meta.heightMax !== null) {
+      if (userHeight < meta.heightMin - 2 || userHeight > meta.heightMax + 2) return false;
+    } else if (meta.heightMin !== null && userHeight < meta.heightMin - 2) {
+      return false;
+    } else if (meta.heightMax !== null && userHeight > meta.heightMax + 2) {
+      return false;
+    }
+  }
+
+  // 2. Классы и задачи (байкпакинг -> гравел/туринг)
+  const allowedTypes = new Set();
+  for (const bt of profile.bike_types || []) {
+    const clean = String(bt || '').trim().toLowerCase().replace(/^#/, '');
+    if (clean) allowedTypes.add(clean);
+  }
+  const hasBikepacking = (profile.tasks || []).some(t =>
+    ['bikepacking', 'байкпакинг'].includes(String(t || '').trim().toLowerCase())
+  );
+  if (hasBikepacking) {
+    allowedTypes.add('гравел');
+    allowedTypes.add('туринг');
+  }
+  if (allowedTypes.size > 0) {
+    let classMatched = false;
+    for (const pt of meta.bikeTypes) {
+      if (allowedTypes.has(pt)) {
+        classMatched = true;
+        break;
+      }
+    }
+    if (!classMatched) return false;
+  }
+
+  // 3. Бюджет (+10% люфт, точная целочисленная проверка)
+  const budgetMax = profile.budget_max != null ? Number(profile.budget_max) : null;
+  if (budgetMax && budgetMax > 0) {
+    if (meta.priceRub === null) return false;
+    if (meta.priceRub * 100 > budgetMax * 110) return false;
+  }
+
+  // 4. Флаги карбон / электроника
+  if (profile.only_carbon && !meta.isCarbon) return false;
+  if (profile.only_electronic && !meta.isElectronic) return false;
+
+  return true;
+}
+
+function findMatchingInStockBikes(profile, postsArg) {
+  const source = Array.isArray(postsArg) ? postsArg : (postsData || []);
+  return source.filter(post => matchCatalogPostToProfile(post, profile));
+}
+
+function countMatchingInStockBikes(profile, postsArg) {
+  return findMatchingInStockBikes(profile, postsArg).length;
+}
+
 // Переключение главных категорий
 function setCategory(cat) {
   currentCategory = cat;
@@ -690,6 +873,11 @@ function setCategory(cat) {
       btn.classList.add('active');
     }
   });
+
+  const topBannersDiv = document.getElementById('bikes-top-banners');
+  if (topBannersDiv && topBannersDiv.style) {
+    topBannersDiv.style.display = (cat === 'bikes') ? 'block' : 'none';
+  }
 
   const filtersDiv = document.getElementById('filters');
   if (filtersDiv && filtersDiv.style) {
@@ -741,7 +929,7 @@ async function loadProducts() {
   const CACHE_KEY = 'lrl_catalog_cache_v1';
   const startParam = getStartParam();
 
-  // Мгновенно обрабатываем параметры запуска (например, ?startapp=filter или calculator)
+  // Мгновенно обрабатываем параметры запуска (например, ?startapp=filter, kits, parts, cabinet, reviews)
   handleStartParamNavigation(startParam);
 
   // 1. МГНОВЕННЫЙ СТАРТ: если есть кэш — отрисовываем за 0 мс без спиннера
@@ -751,6 +939,7 @@ async function loadProducts() {
       const cachedData = JSON.parse(cachedRaw);
       if (Array.isArray(cachedData) && cachedData.length > 0) {
         postsData = cachedData;
+        window.postsData = postsData;
         renderCatalog();
 
         // Если перешли по диплинку товара — сразу прыгаем к карточке
@@ -778,6 +967,7 @@ async function loadProducts() {
     // Если данные изменились или кэша ещё не было — обновляем память и интерфейс
     if (freshRaw !== cachedRaw || !postsData || postsData.length === 0) {
       postsData = freshData;
+      window.postsData = postsData;
       try {
         localStorage.setItem(CACHE_KEY, freshRaw);
       } catch (e) {}
@@ -893,6 +1083,10 @@ window.toggleCabinetRadar = toggleCabinetRadar;
 window.updateCabinetProfileFromSave = updateCabinetProfileFromSave;
 window.openQuizFromCabinet = openQuizFromCabinet;
 window.applyCabinetProfileToCatalog = applyCabinetProfileToCatalog;
+window.extractCatalogItemMeta = extractCatalogItemMeta;
+window.matchCatalogPostToProfile = matchCatalogPostToProfile;
+window.findMatchingInStockBikes = findMatchingInStockBikes;
+window.countMatchingInStockBikes = countMatchingInStockBikes;
 
 // Надежный запуск: если DOM уже готов — стартуем сразу, если нет — ждем DOMContentLoaded
 if (document.readyState === 'loading') {

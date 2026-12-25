@@ -25,15 +25,25 @@ function createClassList(initial = []) {
   };
 }
 
-function createEnv({ initData = 'user=%7B%22id%22%3A777%7D&hash=abc', fetchImpl = null } = {}) {
+function createEnv({
+  initData = 'user=%7B%22id%22%3A777%7D&hash=abc',
+  startParam = '',
+  search = '',
+  fetchImpl = null
+} = {}) {
   const fetchCalls = [];
+  const scrollCalls = [];
+  const topBannersEl = { style: { display: 'block' } };
   const cabinetEl = { innerHTML: '', style: { display: 'none' } };
   const catalogEl = {
     innerHTML: '',
     style: { display: 'grid' },
-    scrollIntoView: () => {}
+    scrollIntoView: opts => scrollCalls.push({ id: 'catalog', opts })
   };
-  const filtersEl = { style: { display: 'block' }, scrollIntoView: () => {} };
+  const filtersEl = {
+    style: { display: 'block' },
+    scrollIntoView: opts => scrollCalls.push({ id: 'filters', opts })
+  };
   const calcEl = { style: { display: 'none' } };
   const fititiEl = { style: { display: 'none' } };
   const quizContentEl = { innerHTML: '' };
@@ -62,6 +72,7 @@ function createEnv({ initData = 'user=%7B%22id%22%3A777%7D&hash=abc', fetchImpl 
   }));
 
   const elements = {
+    'bikes-top-banners': topBannersEl,
     'cabinet-section': cabinetEl,
     catalog: catalogEl,
     filters: filtersEl,
@@ -89,17 +100,20 @@ function createEnv({ initData = 'user=%7B%22id%22%3A777%7D&hash=abc', fetchImpl 
     Telegram: {
       WebApp: {
         initData,
-        initDataUnsafe: {},
+        initDataUnsafe: startParam ? { start_param: startParam } : {},
         ready: () => {},
         expand: () => {}
       }
     },
-    location: { search: '' }
+    location: { search }
   };
 
   const defaultFetch = async (url, opts = {}) => {
     fetchCalls.push({ url, opts });
     if (fetchImpl) return fetchImpl(url, opts);
+    if (String(url).startsWith('./products.json')) {
+      return { ok: true, status: 200, json: async () => [] };
+    }
     return { ok: true, status: 200, json: async () => ({ ok: true, exists: false, profile: null }) };
   };
 
@@ -127,11 +141,22 @@ function createEnv({ initData = 'user=%7B%22id%22%3A777%7D&hash=abc', fetchImpl 
   vm.runInNewContext(appJsCode, context, { filename: 'js/app.js' });
   vm.runInNewContext(quizJsCode, context, { filename: 'js/quiz.js' });
 
-  return { window: windowObj, cabinetEl, catalogEl, quizContentEl, tabBtns, pills, fetchCalls };
+  return {
+    window: windowObj,
+    topBannersEl,
+    cabinetEl,
+    catalogEl,
+    quizContentEl,
+    tabBtns,
+    pills,
+    fetchCalls,
+    scrollCalls
+  };
 }
 
-test('index.html uses fixed bottom-nav with 5 tabs and style.css accounts for safe-area-inset-bottom', () => {
+test('index.html uses fixed bottom-nav with 5 tabs, #bikes-top-banners wrapper, and safe-area CSS', () => {
   assert.ok(!indexHtml.includes('<div class="tabs">'), 'Top .tabs row must be removed');
+  assert.ok(indexHtml.includes('id="bikes-top-banners"'));
   assert.ok(indexHtml.includes('class="bottom-nav"'));
   for (const cat of ['bikes', 'upgrade_kits', 'components', 'cabinet', 'reviews']) {
     assert.ok(indexHtml.includes(`data-cat="${cat}"`), `Missing bottom tab ${cat}`);
@@ -140,6 +165,56 @@ test('index.html uses fixed bottom-nav with 5 tabs and style.css accounts for sa
   assert.ok(styleCss.includes('position: fixed;'));
   assert.ok(styleCss.includes('env(safe-area-inset-bottom'));
   assert.ok(styleCss.includes('padding-bottom: calc('));
+});
+
+test('Top banners (#bikes-top-banners) show ONLY on Bikes tab and hide on all other tabs', () => {
+  const env = createEnv();
+  env.window.setCategory('bikes');
+  assert.equal(env.topBannersEl.style.display, 'block');
+
+  for (const otherCat of ['upgrade_kits', 'components', 'cabinet', 'reviews']) {
+    env.window.setCategory(otherCat);
+    assert.equal(
+      env.topBannersEl.style.display,
+      'none',
+      `#bikes-top-banners must be hidden on ${otherCat}`
+    );
+  }
+
+  env.window.setCategory('bikes');
+  assert.equal(env.topBannersEl.style.display, 'block');
+});
+
+test('All startapp tab deep links (filter, kits, parts, cabinet, reviews) activate correct tabs', async () => {
+  const cases = [
+    { param: 'filter', expectedCat: 'bikes', expectScroll: true },
+    { param: 'kits', expectedCat: 'upgrade_kits', expectScroll: false },
+    { param: 'parts', expectedCat: 'components', expectScroll: false },
+    { param: 'cabinet', expectedCat: 'cabinet', expectScroll: false },
+    { param: 'reviews', expectedCat: 'reviews', expectScroll: false }
+  ];
+
+  for (const { param, expectedCat, expectScroll } of cases) {
+    // 1. Через Telegram.WebApp.initDataUnsafe.start_param
+    const envTg = createEnv({ startParam: param });
+    await envTg.window.loadProducts();
+    const activeTab = envTg.tabBtns.find(b => b.classList.contains('active'));
+    assert.equal(activeTab?.cat, expectedCat, `start_param=${param} should activate ${expectedCat}`);
+    assert.equal(
+      envTg.topBannersEl.style.display,
+      expectedCat === 'bikes' ? 'block' : 'none'
+    );
+    if (expectScroll) {
+      assert.ok(envTg.scrollCalls.some(c => c.id === 'filters'));
+    }
+
+    // 2. Через URL query ?startapp=...
+    const envUrl = createEnv({ startParam: '', search: `?startapp=${param}` });
+    assert.equal(envUrl.window.getStartParam(), param);
+    await envUrl.window.loadProducts();
+    const activeUrlTab = envUrl.tabBtns.find(b => b.classList.contains('active'));
+    assert.equal(activeUrlTab?.cat, expectedCat, `?startapp=${param} should activate ${expectedCat}`);
+  }
 });
 
 test('Mini App API uses exact Render URL https://liferidelife-t03g.onrender.com and friendly fetch error text', async () => {
@@ -225,7 +300,7 @@ test('mapQuizStateToProfile maps race road and sport endurance with correct budg
   assert.equal(comfortEndurance.budget_max, 600000);
 });
 
-test('Cabinet tab loads GET /api/profile, renders Abhaz Band cert + inseam, and toggles radar', async () => {
+test('Cabinet tab loads GET /api/profile, renders new Abhaz Band cert text + inseam, and toggles radar', async () => {
   const storedProfile = {
     telegram_id: 777,
     height_cm: 180,
@@ -273,7 +348,13 @@ test('Cabinet tab loads GET /api/profile, renders Abhaz Band cert + inseam, and 
 
   assert.equal(env.cabinetEl.style.display, 'flex');
   assert.equal(env.catalogEl.style.display, 'none');
+  assert.equal(env.topBannersEl.style.display, 'none');
   assert.ok(env.cabinetEl.innerHTML.includes('🎁 Клубный сертификат Abhaz Band'));
+  assert.ok(
+    env.cabinetEl.innerHTML.includes(
+      '🔒 Разблокируется при покупке велосипеда — даёт право скидок на кемпы и продукцию Abhaz Band, а также дружеских клубов и магазинов.'
+    )
+  );
   assert.ok(env.cabinetEl.innerHTML.includes('🟢 Активен'));
   assert.ok(env.cabinetEl.innerHTML.includes('180 см'));
   assert.ok(env.cabinetEl.innerHTML.includes('83 см'));
@@ -285,10 +366,48 @@ test('Cabinet tab loads GET /api/profile, renders Abhaz Band cert + inseam, and 
   assert.ok(env.cabinetEl.innerHTML.includes('▶️ Включить радар'));
 });
 
-test('Quiz Step 5 saves profile to POST /api/profile and immediately syncs Cabinet state', async () => {
+test('Quiz Step 5 saves profile and shows smart in-stock count for N > 0 and N == 0', async () => {
+  const sampleProducts = [
+    {
+      id: 101,
+      category: 'bikes',
+      title: 'Карбоновый гравел Canyon на рост 180-186 см', // 178 попадает по ±2 см!
+      rawText: '🔥 В наличии. – фреймсет: карбон;',
+      tags: ['#250_400k', '#вналичии', '#180_190cm', '#гравел'],
+      price: '430 000 ₽' // <= 400 000 * 1.10 (440 000)
+    },
+    {
+      id: 102,
+      category: 'bikes',
+      title: 'Хромолевый туринг Surly Disc Trucker на рост 175-183 см',
+      rawText: '🔥 В наличии. – фреймсет: хромоль;',
+      tags: ['#150_250k', '#вналичии', '#170_180cm', '#туринг'],
+      price: '190 000 ₽'
+    },
+    {
+      id: 103,
+      category: 'bikes',
+      title: 'Карбоновый гравел Giant на рост 175-182 см (под заказ)',
+      rawText: '🔥 Под заказ.',
+      tags: ['#150_250k', '#подзаказ', '#170_180cm', '#гравел'],
+      price: '210 000 ₽'
+    },
+    {
+      id: 104,
+      category: 'bikes',
+      title: 'Карбоновый шоссер Giant на рост 175-182 см',
+      rawText: '🔥 В наличии.',
+      tags: ['#150_250k', '#вналичии', '#170_180cm', '#шоссер'],
+      price: '210 000 ₽'
+    }
+  ];
+
   let postedBody = null;
   const env = createEnv({
     fetchImpl: async (url, opts) => {
+      if (url.startsWith('./products.json')) {
+        return { ok: true, status: 200, json: async () => sampleProducts };
+      }
       if (url.endsWith('/api/profile') && opts.method === 'POST') {
         postedBody = JSON.parse(opts.body);
         return {
@@ -305,6 +424,9 @@ test('Quiz Step 5 saves profile to POST /api/profile and immediately syncs Cabin
     }
   });
 
+  await env.window.loadProducts();
+
+  // Случай 1: N = 2 (байки 101 и 102 подходят; 103 под заказ, 104 шоссер)
   env.window.openQuiz();
   env.window.quizUpdateHeight(178);
   env.window.quizToggleInseam(true);
@@ -315,7 +437,6 @@ test('Quiz Step 5 saves profile to POST /api/profile and immediately syncs Cabin
   env.window.quizFinish();
 
   assert.ok(env.quizContentEl.innerHTML.includes('🔔 Сохранить в Вело-радар'));
-
   await env.window.quizSaveToRadar();
 
   assert.ok(postedBody);
@@ -327,10 +448,25 @@ test('Quiz Step 5 saves profile to POST /api/profile and immediately syncs Cabin
 
   assert.ok(
     env.quizContentEl.innerHTML.includes(
-      '✅ Сохранено! Помощник пришлёт уведомление, как только появится подходящий байк'
+      '✅ Сохранено! Прямо сейчас в наличии есть 2 подходящих вариантов — посмотри их ниже. Если не устроят, помощник пришлёт уведомление при поступлении новых байков под твои параметры.'
     )
   );
-  // Вкладка «Кабинет» сразу получила сохранённый профиль
+  assert.ok(env.quizContentEl.innerHTML.includes('🔍 Показать подходящие в наличии (2)'));
   assert.ok(env.cabinetEl.innerHTML.includes('178 см'));
   assert.ok(env.cabinetEl.innerHTML.includes('82 см'));
+
+  // Случай 2: N = 0 (рост 150 см — ни один байк не подходит)
+  env.window.openQuiz();
+  env.window.quizUpdateHeight(150);
+  env.window.quizSetField('surface', 'gravel');
+  env.window.quizSetField('budget', '0_150k');
+  env.window.quizFinish();
+  await env.window.quizSaveToRadar();
+
+  assert.ok(
+    env.quizContentEl.innerHTML.includes(
+      '✅ Сохранено! Прямо сейчас точных вариантов в наличии нет, но помощник пришлёт уведомление первым, как только поступит байк под твои параметры.'
+    )
+  );
+  assert.ok(!env.quizContentEl.innerHTML.includes('в наличии (0)'));
 });
