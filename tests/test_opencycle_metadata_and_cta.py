@@ -325,6 +325,11 @@ class TestChannelPostCTAKeyboard(unittest.TestCase):
         aiogram_types.InlineQueryResultsButton = object
         aiogram_types.InlineKeyboardMarkup = StubInlineKeyboardMarkup
         aiogram_types.InlineKeyboardButton = StubInlineKeyboardButton
+        aiogram_types.KeyboardButton = lambda text="": text
+        aiogram_types.ReplyKeyboardMarkup = lambda keyboard=None, resize_keyboard=True: (
+            keyboard,
+            resize_keyboard,
+        )
 
         aiogram_webhook = types.ModuleType("aiogram.webhook")
         aiogram_webhook_srv = types.ModuleType("aiogram.webhook.aiohttp_server")
