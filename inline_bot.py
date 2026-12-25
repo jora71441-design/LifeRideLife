@@ -75,7 +75,7 @@ from radar_profiles import (
 )
 
 TOKEN = os.getenv("BOT_TOKEN")
-WEBHOOK_HOST = os.getenv("RENDER_EXTERNAL_URL", "https://liferidelife.onrender.com")
+WEBHOOK_HOST = os.getenv("RENDER_EXTERNAL_URL", "https://liferidelife-t03g.onrender.com")
 WEBHOOK_PATH = "/webhook"
 WEBHOOK_URL = f"{WEBHOOK_HOST}{WEBHOOK_PATH}"
 CHANNEL_ID = os.getenv("CHANNEL_ID", "@LifeRideLife")
@@ -87,15 +87,6 @@ CHANNEL_CTA_URL = "https://t.me/liferidelife_bot/app?startapp=filter"
 PITI4_URL = "https://t.me/Piti4"
 CABINET_BUTTON_TEXT = "👤 Мой кабинет"
 RADAR_NOTIFY_DELAY_SECONDS = 0.05
-DEFAULT_CORS_ORIGIN = "https://jora71441-design.github.io"
-ALLOWED_CORS_ORIGINS = frozenset(
-    {DEFAULT_CORS_ORIGIN}
-    | {
-        origin.strip().rstrip("/")
-        for origin in os.getenv("CORS_EXTRA_ORIGINS", "").split(",")
-        if origin.strip()
-    }
-)
 
 ALBUM_BUFFER_DELAY = 2.0
 MAX_DRAFTS_IN_MEMORY = 20
@@ -1776,17 +1767,12 @@ async def on_shutdown(bot: Bot):
 
 
 def build_cors_headers(request: web.Request | None = None) -> dict[str, str]:
-    """Формирует CORS-заголовки для запросов из Mini App (GitHub Pages)."""
-    origin = ""
-    if request is not None:
-        origin = (request.headers.get("Origin") or "").strip().rstrip("/")
-    allowed_origin = origin if origin in ALLOWED_CORS_ORIGINS else DEFAULT_CORS_ORIGIN
+    """Формирует CORS-заголовки для каждого ответа API Mini App (OPTIONS/200/400/401/500)."""
     return {
-        "Access-Control-Allow-Origin": allowed_origin,
+        "Access-Control-Allow-Origin": "*",
         "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
         "Access-Control-Allow-Headers": "Content-Type, X-Telegram-Init-Data, Authorization",
         "Access-Control-Max-Age": "86400",
-        "Vary": "Origin",
     }
 
 
@@ -2059,10 +2045,41 @@ async def api_toggle_profile(request: web.Request) -> web.Response:
     )
 
 
+async def cors_api_middleware(request: web.Request, handler):
+    """Гарантирует CORS-заголовки на каждый ответ (OPTIONS 204, 200, 400, 401, 500)."""
+    if getattr(request, "method", "") == "OPTIONS":
+        return web.Response(status=204, headers=build_cors_headers(request))
+
+    path = getattr(request, "path", "") or ""
+    is_api = path.startswith("/api/")
+    try:
+        resp = await handler(request)
+    except Exception as exc:
+        http_exc_cls = getattr(web, "HTTPException", None)
+        if http_exc_cls is not None and isinstance(exc, http_exc_cls):
+            for key, val in build_cors_headers(request).items():
+                exc.headers[key] = val
+            raise
+        if is_api:
+            print(f"[ERROR] Необработанная ошибка в {path}: {exc}")
+            return _api_json_response(
+                {"ok": False, "error": "Внутренняя ошибка сервера. Попробуйте через пару секунд."},
+                status=500,
+                request=request,
+            )
+        raise
+
+    if is_api and getattr(resp, "headers", None) is not None:
+        for key, val in build_cors_headers(request).items():
+            resp.headers[key] = val
+    return resp
+
+
 def main():
     dp.startup.register(on_startup)
     dp.shutdown.register(on_shutdown)
-    app = web.Application()
+    mw_decorator = getattr(web, "middleware", lambda fn: fn)
+    app = web.Application(middlewares=[mw_decorator(cors_api_middleware)])
 
     async def healthcheck(request):
         return web.Response(text="Helper is alive!", status=200)

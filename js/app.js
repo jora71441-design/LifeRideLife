@@ -272,7 +272,9 @@ function handleStartParamNavigation(startParam) {
 
 // === КОНФИГ API И ЛИЧНЫЙ КАБИНЕТ («👤 Кабинет») ===
 
-const LRL_API_BASE_URL = window.LRL_API_BASE_URL || 'https://liferidelife.onrender.com';
+const LRL_API_BASE_URL = String(
+  window.LRL_API_BASE_URL || 'https://liferidelife-t03g.onrender.com'
+).replace(/\/+$/, '');
 
 const CABINET_CLASS_LABELS = {
   'шоссер': 'Шоссер',
@@ -325,11 +327,19 @@ async function lrlApiFetch(path, options = {}) {
     headers['Content-Type'] = 'application/json';
   }
 
-  const response = await fetch(`${LRL_API_BASE_URL}${path}`, {
-    method: options.method || 'GET',
-    headers,
-    body: options.body
-  });
+  let response;
+  try {
+    response = await fetch(`${LRL_API_BASE_URL}${path}`, {
+      method: options.method || 'GET',
+      headers,
+      body: options.body
+    });
+  } catch (netErr) {
+    const err = new Error('Сервер просыпается или временно недоступен — попробуйте через пару секунд.');
+    err.cause = netErr;
+    throw err;
+  }
+
   let data = null;
   try {
     data = await response.json();
@@ -337,8 +347,8 @@ async function lrlApiFetch(path, options = {}) {
     data = null;
   }
   if (!response.ok || (data && data.ok === false)) {
-    const errMsg = (data && data.error) || `Ошибка сервера (${response.status})`;
-    const err = new Error(errMsg);
+    const serverMsg = data && data.error ? `${data.error} (HTTP ${response.status})` : `Ошибка сервера (HTTP ${response.status}). Попробуйте через пару секунд.`;
+    const err = new Error(serverMsg);
     err.status = response.status;
     throw err;
   }

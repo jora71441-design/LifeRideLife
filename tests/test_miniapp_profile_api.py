@@ -187,7 +187,7 @@ class TestMiniAppProfileApiEndpoints(unittest.TestCase):
         }
 
     @staticmethod
-    def _make_request(headers=None, body=None):
+    def _make_request(headers=None, body=None, method="GET", path="/api/profile"):
         raw_text = json.dumps(body, ensure_ascii=False) if body is not None else ""
 
         async def _json():
@@ -198,9 +198,21 @@ class TestMiniAppProfileApiEndpoints(unittest.TestCase):
 
         return types.SimpleNamespace(
             headers=headers or {},
+            method=method,
+            path=path,
             json=_json,
             text=_text,
         )
+
+    def _assert_cors_headers(self, resp):
+        self.assertIsNotNone(resp.headers)
+        self.assertEqual(resp.headers["Access-Control-Allow-Origin"], "*")
+        self.assertEqual(resp.headers["Access-Control-Allow-Methods"], "GET, POST, OPTIONS")
+        self.assertEqual(
+            resp.headers["Access-Control-Allow-Headers"],
+            "Content-Type, X-Telegram-Init-Data, Authorization",
+        )
+        self.assertEqual(resp.headers["Access-Control-Max-Age"], "86400")
 
     def test_cors_preflight_and_get_post_toggle_profile_endpoints(self):
         stubs = self._build_stubs()
@@ -220,16 +232,19 @@ class TestMiniAppProfileApiEndpoints(unittest.TestCase):
                 "X-Telegram-Init-Data": valid_init,
             }
 
-            # 1. Preflight OPTIONS
-            opt_resp = asyncio.run(ib.api_options_handler(self._make_request(headers=cors_headers)))
+            # 1. Preflight OPTIONS через handler и через cors_api_middleware -> 204 + CORS
+            opt_req = self._make_request(headers=cors_headers, method="OPTIONS", path="/api/profile")
+            opt_resp = asyncio.run(ib.api_options_handler(opt_req))
             self.assertEqual(opt_resp.status, 204)
-            self.assertEqual(
-                opt_resp.headers["Access-Control-Allow-Origin"],
-                "https://jora71441-design.github.io",
-            )
-            self.assertIn("X-Telegram-Init-Data", opt_resp.headers["Access-Control-Allow-Headers"])
+            self._assert_cors_headers(opt_resp)
 
-            # 2. 401 при невалидной подписи
+            mw_opt_resp = asyncio.run(
+                ib.cors_api_middleware(opt_req, AsyncMock(side_effect=AssertionError("should not call handler")))
+            )
+            self.assertEqual(mw_opt_resp.status, 204)
+            self._assert_cors_headers(mw_opt_resp)
+
+            # 2. 401 при невалидной подписи -> CORS присутствует
             unauth_resp = asyncio.run(
                 ib.api_get_profile(
                     self._make_request(
@@ -241,18 +256,16 @@ class TestMiniAppProfileApiEndpoints(unittest.TestCase):
                 )
             )
             self.assertEqual(unauth_resp.status, 401)
-            self.assertEqual(
-                unauth_resp.headers["Access-Control-Allow-Origin"],
-                "https://jora71441-design.github.io",
-            )
+            self._assert_cors_headers(unauth_resp)
 
-            # 3. GET /api/profile когда профиля ещё нет -> {exists: false}
+            # 3. GET /api/profile когда профиля ещё нет -> 200 {exists: false} + CORS
             with (
                 patch.object(ib, "is_supabase_configured", return_value=True),
                 patch.object(ib, "get_user_profile", return_value=None),
             ):
                 empty_resp = asyncio.run(ib.api_get_profile(self._make_request(headers=cors_headers)))
             self.assertEqual(empty_resp.status, 200)
+            self._assert_cors_headers(empty_resp)
             empty_data = json.loads(empty_resp.text)
             self.assertIs(empty_data["exists"], False)
             self.assertIsNone(empty_data["profile"])
@@ -281,9 +294,12 @@ class TestMiniAppProfileApiEndpoints(unittest.TestCase):
                 patch.object(ib, "upsert_user_profile", side_effect=fake_upsert),
             ):
                 save_resp = asyncio.run(
-                    ib.api_save_profile(self._make_request(headers=cors_headers, body=post_body))
+                    ib.api_save_profile(
+                        self._make_request(headers=cors_headers, body=post_body, method="POST")
+                    )
                 )
             self.assertEqual(save_resp.status, 200)
+            self._assert_cors_headers(save_resp)
             save_data = json.loads(save_resp.text)
             self.assertIs(save_data["ok"], True)
             self.assertIs(save_data["exists"], True)
@@ -299,16 +315,17 @@ class TestMiniAppProfileApiEndpoints(unittest.TestCase):
             self.assertIs(captured_upsert["radar_active"], True)
             self.assertIs(captured_upsert["is_blocked"], False)
 
-            # 5. POST /api/profile валидация некорректного роста -> 400
+            # 5. POST /api/profile валидация некорректного роста -> 400 + CORS
             with patch.object(ib, "is_supabase_configured", return_value=True):
                 bad_resp = asyncio.run(
                     ib.api_save_profile(
-                        self._make_request(headers=cors_headers, body={"height_cm": 110})
+                        self._make_request(headers=cors_headers, body={"height_cm": 110}, method="POST")
                     )
                 )
             self.assertEqual(bad_resp.status, 400)
+            self._assert_cors_headers(bad_resp)
 
-            # 6. POST /api/profile/toggle переключает radar_active
+            # 6. POST /api/profile/toggle переключает radar_active -> 200 + CORS
             with (
                 patch.object(ib, "is_supabase_configured", return_value=True),
                 patch.object(ib, "get_user_profile", return_value={**captured_upsert, "radar_active": True}),
@@ -319,12 +336,30 @@ class TestMiniAppProfileApiEndpoints(unittest.TestCase):
                 ),
             ):
                 toggle_resp = asyncio.run(
-                    ib.api_toggle_profile(self._make_request(headers=cors_headers))
+                    ib.api_toggle_profile(
+                        self._make_request(
+                            headers=cors_headers, method="POST", path="/api/profile/toggle"
+                        )
+                    )
                 )
             self.assertEqual(toggle_resp.status, 200)
+            self._assert_cors_headers(toggle_resp)
             toggle_data = json.loads(toggle_resp.text)
             self.assertIs(toggle_data["radar_active"], False)
             self.assertIs(toggle_data["profile"]["radar_active"], False)
+
+            # 7. Необработанное исключение внутри /api/profile -> 500 + CORS
+            async def crashing_handler(_req):
+                raise RuntimeError("boom")
+
+            err500_resp = asyncio.run(
+                ib.cors_api_middleware(
+                    self._make_request(headers=cors_headers, method="GET", path="/api/profile"),
+                    crashing_handler,
+                )
+            )
+            self.assertEqual(err500_resp.status, 500)
+            self._assert_cors_headers(err500_resp)
         finally:
             for k, old in saved_modules.items():
                 if old is None:

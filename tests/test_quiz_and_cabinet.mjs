@@ -14,6 +14,8 @@ const appJsCode = fs.readFileSync(path.join(repoRoot, 'js', 'app.js'), 'utf8');
 const quizJsCode = fs.readFileSync(path.join(repoRoot, 'js', 'quiz.js'), 'utf8');
 const indexHtml = fs.readFileSync(path.join(repoRoot, 'index.html'), 'utf8');
 
+const styleCss = fs.readFileSync(path.join(repoRoot, 'style.css'), 'utf8');
+
 function createClassList(initial = []) {
   const classes = new Set(initial);
   return {
@@ -38,10 +40,10 @@ function createEnv({ initData = 'user=%7B%22id%22%3A777%7D&hash=abc', fetchImpl 
   const quizProgressBarEl = { style: { width: '25%' } };
   const quizModalEl = { id: 'lrl-quiz-modal', style: { display: 'none' } };
 
-  const tabBtns = ['bikes', 'cabinet', 'upgrade_kits', 'components', 'guides', 'reviews'].map(cat => ({
+  const tabBtns = ['bikes', 'upgrade_kits', 'components', 'cabinet', 'reviews'].map(cat => ({
     cat,
     classList: createClassList(cat === 'bikes' ? ['active'] : []),
-    getAttribute: attr => (attr === 'onclick' ? `setCategory('${cat}')` : null)
+    getAttribute: attr => (attr === 'data-cat' ? cat : (attr === 'onclick' ? `setCategory('${cat}')` : null))
   }));
 
   const pills = [
@@ -84,7 +86,6 @@ function createEnv({ initData = 'user=%7B%22id%22%3A777%7D&hash=abc', fetchImpl 
   };
 
   const windowObj = {
-    LRL_API_BASE_URL: 'https://liferidelife.onrender.com',
     Telegram: {
       WebApp: {
         initData,
@@ -129,10 +130,34 @@ function createEnv({ initData = 'user=%7B%22id%22%3A777%7D&hash=abc', fetchImpl 
   return { window: windowObj, cabinetEl, catalogEl, quizContentEl, tabBtns, pills, fetchCalls };
 }
 
-test('index.html contains «👤 Кабинет» tab and #cabinet-section container', () => {
-  assert.ok(indexHtml.includes("setCategory('cabinet')"));
-  assert.ok(indexHtml.includes('👤 Кабинет'));
+test('index.html uses fixed bottom-nav with 5 tabs and style.css accounts for safe-area-inset-bottom', () => {
+  assert.ok(!indexHtml.includes('<div class="tabs">'), 'Top .tabs row must be removed');
+  assert.ok(indexHtml.includes('class="bottom-nav"'));
+  for (const cat of ['bikes', 'upgrade_kits', 'components', 'cabinet', 'reviews']) {
+    assert.ok(indexHtml.includes(`data-cat="${cat}"`), `Missing bottom tab ${cat}`);
+  }
   assert.ok(indexHtml.includes('id="cabinet-section"'));
+  assert.ok(styleCss.includes('position: fixed;'));
+  assert.ok(styleCss.includes('env(safe-area-inset-bottom'));
+  assert.ok(styleCss.includes('padding-bottom: calc('));
+});
+
+test('Mini App API uses exact Render URL https://liferidelife-t03g.onrender.com and friendly fetch error text', async () => {
+  const env = createEnv({
+    fetchImpl: async () => {
+      throw new TypeError('Failed to fetch');
+    }
+  });
+  assert.equal(env.window.LRL_API_BASE_URL, 'https://liferidelife-t03g.onrender.com');
+
+  await assert.rejects(
+    () => env.window.lrlApiFetch('/api/profile'),
+    err => {
+      assert.ok(err.message.includes('Сервер просыпается'));
+      return true;
+    }
+  );
+  assert.equal(env.fetchCalls[0].url, 'https://liferidelife-t03g.onrender.com/api/profile');
 });
 
 test('mapQuizStateToProfile maps gravel + bikepacking + inseam + budget upper bound cleanly', () => {

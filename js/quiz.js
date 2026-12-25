@@ -527,18 +527,33 @@
           body: JSON.stringify(payload)
         });
       } else {
-        const baseUrl = window.LRL_API_BASE_URL || 'https://liferidelife.onrender.com';
-        const resp = await fetch(`${baseUrl}/api/profile`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Telegram-Init-Data': initData
-          },
-          body: JSON.stringify(payload)
-        });
-        data = await resp.json();
-        if (!resp.ok || data.ok === false) {
-          throw new Error(data.error || `Ошибка сервера (${resp.status})`);
+        const baseUrl = String(
+          window.LRL_API_BASE_URL || 'https://liferidelife-t03g.onrender.com'
+        ).replace(/\/+$/, '');
+        let resp;
+        try {
+          resp = await fetch(`${baseUrl}/api/profile`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Telegram-Init-Data': initData
+            },
+            body: JSON.stringify(payload)
+          });
+        } catch (netErr) {
+          throw new Error('Сервер просыпается или временно недоступен — попробуйте через пару секунд.');
+        }
+        try {
+          data = await resp.json();
+        } catch (e) {
+          data = null;
+        }
+        if (!resp.ok || (data && data.ok === false)) {
+          throw new Error(
+            (data && data.error)
+              ? `${data.error} (HTTP ${resp.status})`
+              : `Ошибка сервера (HTTP ${resp.status}). Попробуйте через пару секунд.`
+          );
         }
       }
 

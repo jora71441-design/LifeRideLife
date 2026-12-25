@@ -30,19 +30,9 @@
   <div class="banner" onclick="openWinspaceCatalog()">🛡 Winspace | Официальный заказ</div>
 
   <!-- Кнопка экспресс-подбора байка -->
-  <button onclick="openQuiz()" style="width: 100%; margin: 8px 0 12px; padding: 12px 16px; border-radius: 12px; background: linear-gradient(135deg, #24a1de, #0077b5); color: #fff; font-weight: 700; font-size: 14px; border: none; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 8px; box-shadow: 0 4px 14px rgba(36, 161, 222, 0.35);">
+  <button onclick="openQuiz()" style="width: 100%; margin: 8px 0 14px; padding: 12px 16px; border-radius: 12px; background: linear-gradient(135deg, #24a1de, #0077b5); color: #fff; font-weight: 700; font-size: 14px; border: none; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 8px; box-shadow: 0 4px 14px rgba(36, 161, 222, 0.35);">
     🎯 Подобрать байк под свои задачи
   </button>
-
-  <!-- Главные категории -->
-  <div class="tabs">
-    <button class="tab-btn active" onclick="setCategory('bikes')">🚲 Велосипеды</button>
-    <button class="tab-btn" onclick="setCategory('cabinet')">👤 Кабинет</button>
-    <button class="tab-btn" onclick="setCategory('upgrade_kits')">⚡ Upgrade Kits</button>
-    <button class="tab-btn" onclick="setCategory('components')">⚙️ Комплектующие</button>
-    <button class="tab-btn" onclick="setCategory('guides')">💡 Полезности</button>
-    <button class="tab-btn" onclick="setCategory('reviews')">⭐ Отзывы</button>
-  </div>
 
   <!-- Расширенные фильтры -->
   <div id="filters">
@@ -223,6 +213,30 @@
   <div class="catalog" id="catalog">
     <div class="status-msg">⏳ Загрузка полной базы товаров...</div>
   </div>
+
+  <!-- Нижняя фиксированная панель навигации -->
+  <nav class="bottom-nav" id="bottom-nav" aria-label="Навигация">
+    <button type="button" class="bottom-nav-btn tab-btn active" data-cat="bikes" onclick="setCategory('bikes')">
+      <span class="bottom-nav-icon">🚲</span>
+      <span class="bottom-nav-label">Велосипеды</span>
+    </button>
+    <button type="button" class="bottom-nav-btn tab-btn" data-cat="upgrade_kits" onclick="setCategory('upgrade_kits')">
+      <span class="bottom-nav-icon">⚡</span>
+      <span class="bottom-nav-label">Upgrade Kits</span>
+    </button>
+    <button type="button" class="bottom-nav-btn tab-btn" data-cat="components" onclick="setCategory('components')">
+      <span class="bottom-nav-icon">⚙️</span>
+      <span class="bottom-nav-label">Комплектующие</span>
+    </button>
+    <button type="button" class="bottom-nav-btn tab-btn" data-cat="cabinet" onclick="setCategory('cabinet')">
+      <span class="bottom-nav-icon">👤</span>
+      <span class="bottom-nav-label">Кабинет</span>
+    </button>
+    <button type="button" class="bottom-nav-btn tab-btn" data-cat="reviews" onclick="setCategory('reviews')">
+      <span class="bottom-nav-icon">⭐️</span>
+      <span class="bottom-nav-label">Отзывы</span>
+    </button>
+  </nav>
 
   <!-- Модальное окно конфигуратора Winspace -->
   <div id="winspace-modal" class="modal-overlay" style="display: none;">
