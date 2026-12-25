@@ -215,7 +215,7 @@ function filterPosts(posts, category, activeTags) {
 
     for (const [group, groupTags] of tagsByGroup.entries()) {
       const groupMatched =
-        group === 'height'
+        group === 'height' || group === 'class'
           ? groupTags.some(tag => postMatchesTag(tags, raw, tag))
           : groupTags.every(tag => postMatchesTag(tags, raw, tag));
       if (!groupMatched) return false;
@@ -617,10 +617,37 @@ function openQuizFromCabinet() {
   }
 }
 
+function applyProgrammaticCatalogFilters(tagsList) {
+  setCategory('bikes');
+  selectedTags.clear();
+
+  for (const rawTag of tagsList || []) {
+    const tag = String(rawTag || '').trim();
+    if (tag) {
+      selectedTags.add(tag);
+    }
+  }
+
+  syncFilterPillsUI();
+  renderCatalog();
+
+  const catalogEl = document.getElementById('catalog');
+  if (catalogEl && typeof catalogEl.scrollIntoView === 'function') {
+    catalogEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+}
+
+function countCatalogBikesForTags(tagsList, postsArg) {
+  const source = Array.isArray(postsArg) ? postsArg : (postsData || []);
+  return filterPosts(source, 'bikes', tagsList || []).length;
+}
+
 function applyCabinetProfileToCatalog(profileArg) {
   const profile = profileArg || cabinetState.profile;
-  setCategory('bikes');
-  if (!profile) return;
+  if (!profile) {
+    setCategory('bikes');
+    return;
+  }
 
   const tagsToSelect = ['#вналичии'];
 
@@ -639,20 +666,24 @@ function applyCabinetProfileToCatalog(profileArg) {
     'эндуранс',
     'гоночныйэндуранс',
     'аэрошоссер',
-    'кроссач'
+    'кроссач',
+    'туринг'
   ]);
-  let pickedClass = '';
+  const pickedClasses = [];
   for (const bt of profile.bike_types || []) {
     const clean = String(bt || '').trim().toLowerCase().replace(/^#/, '');
     if (catalogClassSet.has(clean)) {
-      pickedClass = `#${clean}`;
-      break;
+      const tag = `#${clean}`;
+      if (!pickedClasses.includes(tag)) pickedClasses.push(tag);
     }
   }
-  if (!pickedClass && (profile.tasks || []).some(t => ['bikepacking', 'байкпакинг'].includes(String(t).toLowerCase()))) {
-    pickedClass = '#гравел';
+  if (
+    pickedClasses.length === 0 &&
+    (profile.tasks || []).some(t => ['bikepacking', 'байкпакинг'].includes(String(t).toLowerCase()))
+  ) {
+    pickedClasses.push('#гравел', '#туринг');
   }
-  if (pickedClass) tagsToSelect.push(pickedClass);
+  tagsToSelect.push(...pickedClasses);
 
   const bMax = Number(profile.budget_max);
   if (bMax > 0) {
@@ -666,17 +697,7 @@ function applyCabinetProfileToCatalog(profileArg) {
     tagsToSelect.push('#электро');
   }
 
-  selectedTags.clear();
-  for (const tag of tagsToSelect) {
-    applyTagSelection(selectedTags, tag, getFilterGroup(tag));
-  }
-  syncFilterPillsUI();
-  renderCatalog();
-
-  const catalogEl = document.getElementById('catalog');
-  if (catalogEl) {
-    catalogEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  }
+  applyProgrammaticCatalogFilters(tagsToSelect);
 }
 
 // === КЛИЕНТСКИЙ МАТЧИНГ ПРОФИЛЯ ПО КАТАЛОГУ products.json (ИЗ НАЛИЧИЯ) ===
@@ -1083,6 +1104,9 @@ window.toggleCabinetRadar = toggleCabinetRadar;
 window.updateCabinetProfileFromSave = updateCabinetProfileFromSave;
 window.openQuizFromCabinet = openQuizFromCabinet;
 window.applyCabinetProfileToCatalog = applyCabinetProfileToCatalog;
+window.applyProgrammaticCatalogFilters = applyProgrammaticCatalogFilters;
+window.countCatalogBikesForTags = countCatalogBikesForTags;
+window.syncFilterPillsUI = syncFilterPillsUI;
 window.extractCatalogItemMeta = extractCatalogItemMeta;
 window.matchCatalogPostToProfile = matchCatalogPostToProfile;
 window.findMatchingInStockBikes = findMatchingInStockBikes;

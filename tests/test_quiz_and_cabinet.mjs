@@ -58,12 +58,18 @@ function createEnv({
 
   const pills = [
     '#вналичии',
+    '#150_160cm',
     '#170_180cm',
     '#180_190cm',
     '#гравел',
     '#шоссер',
+    '#аэрошоссер',
+    '#эндуранс',
+    '#гоночныйэндуранс',
+    '#0_150к',
     '#150_250к',
     '#250_400к',
+    '#400_600к',
     '#электро'
   ].map(tag => ({
     tag,
@@ -285,7 +291,7 @@ test('mapQuizStateToProfile maps race road and sport endurance with correct budg
     tasks: { longDistance: false, fasterAsphalt: false, bikepacking: false },
     budget: '0_150k'
   });
-  assert.deepEqual(Array.from(sportEndurance.bike_types), ['гоночныйэндуранс']);
+  assert.deepEqual(Array.from(sportEndurance.bike_types), ['эндуранс', 'гоночныйэндуранс']);
   assert.equal(sportEndurance.budget_max, 150000);
 
   const comfortEndurance = env.window.mapQuizStateToProfile({
@@ -296,7 +302,7 @@ test('mapQuizStateToProfile maps race road and sport endurance with correct budg
     tasks: {},
     budget: '400_600k'
   });
-  assert.deepEqual(Array.from(comfortEndurance.bike_types), ['эндуранс']);
+  assert.deepEqual(Array.from(comfortEndurance.bike_types), ['эндуранс', 'гоночныйэндуранс']);
   assert.equal(comfortEndurance.budget_max, 600000);
 });
 
@@ -371,34 +377,34 @@ test('Quiz Step 5 saves profile and shows smart in-stock count for N > 0 and N =
     {
       id: 101,
       category: 'bikes',
-      title: 'Карбоновый гравел Canyon на рост 180-186 см', // 178 попадает по ±2 см!
+      title: 'Карбоновый гравел Canyon на рост 174-182 см',
       rawText: '🔥 В наличии. – фреймсет: карбон;',
-      tags: ['#250_400k', '#вналичии', '#180_190cm', '#гравел'],
-      price: '430 000 ₽' // <= 400 000 * 1.10 (440 000)
+      tags: ['#250_400k', '#вналичии', '#170_180cm', '#гравел'],
+      price: '310 000 ₽'
     },
     {
       id: 102,
       category: 'bikes',
       title: 'Хромолевый туринг Surly Disc Trucker на рост 175-183 см',
       rawText: '🔥 В наличии. – фреймсет: хромоль;',
-      tags: ['#150_250k', '#вналичии', '#170_180cm', '#туринг'],
-      price: '190 000 ₽'
+      tags: ['#250_400k', '#вналичии', '#170_180cm', '#туринг'],
+      price: '270 000 ₽'
     },
     {
       id: 103,
       category: 'bikes',
       title: 'Карбоновый гравел Giant на рост 175-182 см (под заказ)',
       rawText: '🔥 Под заказ.',
-      tags: ['#150_250k', '#подзаказ', '#170_180cm', '#гравел'],
-      price: '210 000 ₽'
+      tags: ['#250_400k', '#подзаказ', '#170_180cm', '#гравел'],
+      price: '280 000 ₽'
     },
     {
       id: 104,
       category: 'bikes',
       title: 'Карбоновый шоссер Giant на рост 175-182 см',
       rawText: '🔥 В наличии.',
-      tags: ['#150_250k', '#вналичии', '#170_180cm', '#шоссер'],
-      price: '210 000 ₽'
+      tags: ['#250_400k', '#вналичии', '#170_180cm', '#шоссер'],
+      price: '290 000 ₽'
     }
   ];
 
@@ -470,3 +476,132 @@ test('Quiz Step 5 saves profile and shows smart in-stock count for N > 0 and N =
   );
   assert.ok(!env.quizContentEl.innerHTML.includes('в наличии (0)'));
 });
+
+test('Comfort Sport (#эндуранс + #гоночныйэндуранс): exact parity between quiz counter N and catalog output + manual single-select preserved', async () => {
+  const catalogProducts = [
+    {
+      id: 201,
+      category: 'bikes',
+      title: 'Trek Domane SL 6 (только #эндуранс)',
+      rawText: '🔥 В наличии.',
+      tags: ['#150_250k', '#вналичии', '#170_180cm', '#эндуранс'],
+      price: '195 000 ₽'
+    },
+    {
+      id: 202,
+      category: 'bikes',
+      title: 'Giant Defy Advanced (только #гоночныйэндуранс)',
+      rawText: '🔥 В наличии.',
+      tags: ['#150_250k', '#вналичии', '#170_180cm', '#гоночныйэндуранс'],
+      price: '215 000 ₽'
+    },
+    {
+      id: 203,
+      category: 'bikes',
+      title: 'Canyon Endurace CF SL (оба тега)',
+      rawText: '🔥 В наличии.',
+      tags: ['#150_250k', '#вналичии', '#170_180cm', '#эндуранс', '#гоночныйэндуранс'],
+      price: '230 000 ₽'
+    },
+    {
+      id: 204,
+      category: 'bikes',
+      title: 'Под заказ — не должен считаться',
+      rawText: '🔥 Под заказ.',
+      tags: ['#150_250k', '#подзаказ', '#170_180cm', '#эндуранс'],
+      price: '200 000 ₽'
+    },
+    {
+      id: 205,
+      category: 'bikes',
+      title: 'Другой класс (#шоссер)',
+      rawText: '🔥 В наличии.',
+      tags: ['#150_250k', '#вналичии', '#170_180cm', '#шоссер'],
+      price: '205 000 ₽'
+    },
+    {
+      id: 206,
+      category: 'bikes',
+      title: 'Другой бюджет (#250_400k)',
+      rawText: '🔥 В наличии.',
+      tags: ['#250_400k', '#вналичии', '#170_180cm', '#гоночныйэндуранс'],
+      price: '310 000 ₽'
+    },
+    {
+      id: 207,
+      category: 'bikes',
+      title: 'Другая ростовка (#180_190cm)',
+      rawText: '🔥 В наличии.',
+      tags: ['#150_250k', '#вналичии', '#180_190cm', '#эндуранс'],
+      price: '210 000 ₽'
+    }
+  ];
+
+  let postedBody = null;
+  const env = createEnv({
+    fetchImpl: async (url, opts) => {
+      if (url.startsWith('./products.json')) {
+        return { ok: true, status: 200, json: async () => catalogProducts };
+      }
+      if (url.endsWith('/api/profile') && opts.method === 'POST') {
+        postedBody = JSON.parse(opts.body);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            exists: true,
+            profile: { ...postedBody, telegram_id: 777, radar_active: true }
+          })
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, exists: false, profile: null }) };
+    }
+  });
+
+  await env.window.loadProducts();
+
+  // Выбираем «Комфортный спорт» на шоссе/all-road (рост 175 -> #170_180cm, бюджет 150-250к)
+  env.window.openQuiz();
+  env.window.quizUpdateHeight(175);
+  env.window.quizSetField('surface', 'asphalt_gravel');
+  env.window.quizSetField('posture', 'sport_endurance');
+  env.window.quizSetField('budget', '150_250k');
+  env.window.quizFinish();
+  await env.window.quizSaveToRadar();
+
+  // В Вело-радар передаются оба класса
+  assert.deepEqual(Array.from(postedBody.bike_types), ['эндуранс', 'гоночныйэндуранс']);
+
+  // Счётчик N = 3 (байки 201, 202, 203)
+  assert.ok(env.quizContentEl.innerHTML.includes('в наличии есть 3 подходящих вариантов'));
+  assert.ok(env.quizContentEl.innerHTML.includes('🔍 Показать подходящие в наличии (3)'));
+
+  // Переходим в каталог по кнопке «🔍 Показать подходящие в наличии (3)»
+  env.window.quizApplyFilters();
+
+  // Подсвечены оба чипа классов одновременно
+  const endurancePill = env.pills.find(p => p.tag === '#эндуранс');
+  const raceEndurancePill = env.pills.find(p => p.tag === '#гоночныйэндуранс');
+  const roadPill = env.pills.find(p => p.tag === '#шоссер');
+  assert.equal(endurancePill.classList.contains('active'), true);
+  assert.equal(raceEndurancePill.classList.contains('active'), true);
+  assert.equal(roadPill.classList.contains('active'), false);
+
+  // Количество карточек в выдаче каталога строго равно N (3: bike-201, bike-202, bike-203)
+  const renderedCards = env.catalogEl.innerHTML.match(/id="bike-\d+"/g) || [];
+  assert.equal(renderedCards.length, 3);
+  assert.ok(env.catalogEl.innerHTML.includes('id="bike-201"'));
+  assert.ok(env.catalogEl.innerHTML.includes('id="bike-202"'));
+  assert.ok(env.catalogEl.innerHTML.includes('id="bike-203"'));
+
+  // Ручной клик по чипу #шоссер по-прежнему работает как жёсткий single-select (сбрасывает оба прежних класса)
+  env.window.toggleTag(roadPill, '#шоссер');
+  assert.equal(roadPill.classList.contains('active'), true);
+  assert.equal(endurancePill.classList.contains('active'), false);
+  assert.equal(raceEndurancePill.classList.contains('active'), false);
+  const roadCards = env.catalogEl.innerHTML.match(/id="bike-\d+"/g) || [];
+  assert.equal(roadCards.length, 1);
+  assert.ok(env.catalogEl.innerHTML.includes('id="bike-205"'));
+});
+
