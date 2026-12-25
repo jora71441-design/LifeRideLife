@@ -45,10 +45,10 @@
     else if (h < 190) { sizeTag = '#180_190cm'; sizeLabel = 'L/XL (56–58)'; }
     else { sizeTag = '#190_200cm'; sizeLabel = 'XL/XXL (58–61)'; }
 
-    // 2. Логика подбора класса рамы (синхронизировано с opencycle_pipeline.py и Mini App)
+    // 2. Логика подбора классов рамы (синхронизировано с opencycle_pipeline.py и Mini App)
     let recommendedClass = 'Endurance Road';
     let classTag = '#эндуранс';
-    let bikeTypes = ['эндуранс'];
+    let bikeTypes = ['эндуранс', 'гоночныйэндуранс'];
 
     if (state.surface === 'gravel') {
       if (tasks.bikepacking) {
@@ -78,11 +78,11 @@
       } else if (state.posture === 'sport_endurance') {
         recommendedClass = 'Спорт-эндюранс / All-Road';
         classTag = '#гоночныйэндуранс';
-        bikeTypes = ['гоночныйэндуранс'];
+        bikeTypes = ['эндуранс', 'гоночныйэндуранс'];
       } else {
         recommendedClass = 'Endurance Road / All-Road';
         classTag = '#эндуранс';
-        bikeTypes = ['эндуранс'];
+        bikeTypes = ['эндуранс', 'гоночныйэндуранс'];
       }
     } else {
       if (state.posture === 'race') {
@@ -92,13 +92,15 @@
       } else if (state.posture === 'sport_endurance') {
         recommendedClass = 'Спорт-эндюранс';
         classTag = '#гоночныйэндуранс';
-        bikeTypes = ['гоночныйэндуранс'];
+        bikeTypes = ['эндуранс', 'гоночныйэндуранс'];
       } else {
         recommendedClass = 'Endurance Road';
         classTag = '#эндуранс';
-        bikeTypes = ['эндуранс'];
+        bikeTypes = ['эндуранс', 'гоночныйэндуранс'];
       }
     }
+
+    const classTags = bikeTypes.map(bt => (bt.startsWith('#') ? bt : `#${bt}`));
 
     // 3. Сопоставление тега бюджета каталога строго по хэштегам LifeRideLife
     let budgetTag = '#150_250к';
@@ -111,7 +113,13 @@
       ? BUDGET_UPPER_BOUNDS[state.budget]
       : 250000;
 
-    return { sizeTag, sizeLabel, recommendedClass, classTag, bikeTypes, budgetTag, budgetMax };
+    return { sizeTag, sizeLabel, recommendedClass, classTag, classTags, bikeTypes, budgetTag, budgetMax };
+  }
+
+  // Единый набор тегов каталога для подсчёта N и кнопки «Показать подходящие в наличии»
+  function buildQuizCatalogTags(stateArg) {
+    const fit = calculateFit(stateArg);
+    return ['#вналичии', fit.sizeTag, ...fit.classTags, fit.budgetTag].filter(Boolean);
   }
 
   // Единый маппинг ответов формы подбора в поля таблицы lrl_user_profiles
@@ -388,7 +396,7 @@
 
           ${saveFeedbackHtml}
 
-          <button id="quiz-show-matches-btn" onclick="quizApplyFilters('${fit.sizeTag}', '${fit.classTag}', '${fit.budgetTag}')" style="padding: 12px; border-radius: 10px; background: rgba(255,255,255,0.12); border: 1px solid rgba(255,255,255,0.2); color: #fff; font-weight: 600; cursor: pointer;">
+          <button id="quiz-show-matches-btn" onclick="quizApplyFilters()" style="padding: 12px; border-radius: 10px; background: rgba(255,255,255,0.12); border: 1px solid rgba(255,255,255,0.2); color: #fff; font-weight: 600; cursor: pointer;">
             ${showMatchesBtnLabel}
           </button>
           
@@ -567,9 +575,9 @@
         }
       }
 
-      const savedProfile = (data && data.profile) || payload;
-      const matchCount = typeof window.countMatchingInStockBikes === 'function'
-        ? window.countMatchingInStockBikes(savedProfile)
+      const catalogTags = buildQuizCatalogTags(quizState);
+      const matchCount = typeof window.countCatalogBikesForTags === 'function'
+        ? window.countCatalogBikesForTags(catalogTags)
         : 0;
 
       quizState.matchedCount = matchCount;
@@ -592,35 +600,48 @@
     }
   };
 
-  window.quizApplyFilters = function (sizeTag, singleClassTag, budgetTag) {
+  window.quizApplyFilters = function (sizeTag, classTagsOrSingle, budgetTag) {
     window.closeQuiz();
+
+    let tagsToActivate;
+    if (!sizeTag && !classTagsOrSingle && !budgetTag) {
+      tagsToActivate = buildQuizCatalogTags(quizState);
+    } else {
+      const classList = Array.isArray(classTagsOrSingle)
+        ? classTagsOrSingle
+        : (classTagsOrSingle ? [classTagsOrSingle] : []);
+      tagsToActivate = ['#вналичии', sizeTag, ...classList, budgetTag].filter(Boolean);
+    }
+
+    if (typeof window.applyProgrammaticCatalogFilters === 'function') {
+      window.applyProgrammaticCatalogFilters(tagsToActivate);
+      return;
+    }
+
     if (typeof window.setCategory === 'function') {
       window.setCategory('bikes');
     }
 
-    // Выставляем фильтры: [В наличии, Размер, Класс, Бюджет]
     if (window.selectedTags) {
       window.selectedTags.clear();
-      const tagsToActivate = ['#вналичии', sizeTag, singleClassTag, budgetTag].filter(Boolean);
+      tagsToActivate.forEach(t => window.selectedTags.add(t));
 
-      if (typeof window.applyTagSelection === 'function' && typeof window.getFilterGroup === 'function') {
-        tagsToActivate.forEach(t => window.applyTagSelection(window.selectedTags, t, window.getFilterGroup(t)));
+      if (typeof window.syncFilterPillsUI === 'function') {
+        window.syncFilterPillsUI();
       } else {
-        tagsToActivate.forEach(t => window.selectedTags.add(t));
-      }
-
-      document.querySelectorAll('.tag-pill').forEach(pill => {
-        const onclickAttr = (pill.getAttribute('onclick') || '').toLowerCase().replace(/#(\d+_\d+)к/g, '#$1k');
-        const isMatched = tagsToActivate.some(t => {
-          const cleanT = t.toLowerCase().replace(/^#(\d+_\d+)к$/, '#$1k');
-          return onclickAttr.includes("'" + cleanT + "'") || onclickAttr.includes('"' + cleanT + '"');
+        document.querySelectorAll('.tag-pill').forEach(pill => {
+          const onclickAttr = (pill.getAttribute('onclick') || '').toLowerCase().replace(/#(\d+_\d+)к/g, '#$1k');
+          const isMatched = tagsToActivate.some(t => {
+            const cleanT = t.toLowerCase().replace(/^#(\d+_\d+)к$/, '#$1k');
+            return onclickAttr.includes("'" + cleanT + "'") || onclickAttr.includes('"' + cleanT + '"');
+          });
+          if (isMatched) {
+            pill.classList.add('active');
+          } else {
+            pill.classList.remove('active');
+          }
         });
-        if (isMatched) {
-          pill.classList.add('active');
-        } else {
-          pill.classList.remove('active');
-        }
-      });
+      }
 
       if (typeof window.renderCatalog === 'function') {
         window.renderCatalog();
@@ -638,6 +659,7 @@
   };
 
   window.calculateFit = calculateFit;
+  window.buildQuizCatalogTags = buildQuizCatalogTags;
   window.mapQuizStateToProfile = mapQuizStateToProfile;
   window.prefillQuizFromProfile = prefillQuizFromProfile;
 })();
