@@ -217,6 +217,7 @@ def enqueue_post(
     caption_html: str,
     title: str,
     now: datetime | None = None,
+    metadata: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], datetime, int]:
     """Добавляет утверждённый пост в ближайший свободный слот и возвращает (row, slot_msk, total_pending)."""
     pending = list_pending_posts()
@@ -225,7 +226,7 @@ def enqueue_post(
         now=now,
     )
 
-    payload = {
+    payload: dict[str, Any] = {
         "admin_chat_id": int(admin_chat_id),
         "photo_file_id": str(photo_file_id),
         "caption_html": caption_html,
@@ -233,6 +234,21 @@ def enqueue_post(
         "scheduled_at": slot_msk.isoformat(),
         "status": "pending",
     }
+
+    if metadata:
+        if metadata.get("height_min") is not None:
+            payload["height_min"] = int(metadata["height_min"])
+        if metadata.get("height_max") is not None:
+            payload["height_max"] = int(metadata["height_max"])
+        if metadata.get("price_rub") is not None:
+            payload["price_rub"] = int(metadata["price_rub"])
+        if metadata.get("bike_type"):
+            payload["bike_type"] = str(metadata["bike_type"]).strip()
+        if metadata.get("is_electronic") is not None:
+            payload["is_electronic"] = bool(metadata["is_electronic"])
+        if metadata.get("is_carbon") is not None:
+            payload["is_carbon"] = bool(metadata["is_carbon"])
+
     created = _supabase_request(
         "POST",
         payload=payload,

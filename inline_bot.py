@@ -23,11 +23,13 @@ from github_uploader import ADMIN_ID, resolve_repo_path, commit_file_to_github
 from pressure_widget import send_pressure_widget
 from opencycle_pipeline import (
     TELEGRAM_CAPTION_HARD_LIMIT,
+    extract_bike_metadata,
     format_model_with_year,
     parse_price_edit_input,
     prepare_edited_caption_html,
     prepare_opencycle_post,
     rendered_caption_length,
+    sync_metadata_from_caption,
     trigger_catalog_update_workflow,
     update_caption_price,
 )
@@ -51,6 +53,8 @@ CHANNEL_ID = os.getenv("CHANNEL_ID", "@LifeRideLife")
 
 PRODUCTS_URL = "https://jora71441-design.github.io/LifeRideLife/products.json"
 BASE_IMG_URL = "https://jora71441-design.github.io/LifeRideLife"
+CHANNEL_CTA_TEXT = "🚲 Подобрать вариант под себя"
+CHANNEL_CTA_URL = "https://t.me/liferidelife_bot/app"
 
 ALBUM_BUFFER_DELAY = 2.0
 MAX_DRAFTS_IN_MEMORY = 20
@@ -270,6 +274,20 @@ def _build_draft_keyboard(draft_id: str) -> InlineKeyboardMarkup:
     )
 
 
+def build_channel_post_keyboard() -> InlineKeyboardMarkup:
+    """Формирует инлайн-кнопку под постом в канале @LifeRideLife (строго url, не web_app)."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=CHANNEL_CTA_TEXT,
+                    url=CHANNEL_CTA_URL,
+                )
+            ]
+        ]
+    )
+
+
 def _pick_best_profile_photo(photos: list[dict[str, Any]]) -> dict[str, Any]:
     """Выбирает главное профильное фото (приоритет первому горизонтальному кадру)."""
     for item in photos:
@@ -416,6 +434,8 @@ async def _run_opencycle_pipeline(
                 "photo_filename": photo_filename,
                 "caption": prepared.caption,
                 "parsed_data": prepared.parsed_data,
+                "metadata": prepared.metadata
+                or extract_bike_metadata(prepared.parsed_data, source_text),
                 "preview_message_id": preview_msg.message_id,
                 "status": "ready",
             }
@@ -556,6 +576,14 @@ async def handle_admin_draft_edit(message: types.Message):
         return
 
     draft["caption"] = updated_caption
+    base_metadata = draft.get("metadata") or extract_bike_metadata(
+        draft.get("parsed_data") or {},
+        draft.get("source_text", ""),
+    )
+    updated_metadata = sync_metadata_from_caption(base_metadata, updated_caption)
+    if new_price is not None:
+        updated_metadata["price_rub"] = new_price
+    draft["metadata"] = updated_metadata
     _admin_editing_draft_id.pop(ADMIN_ID, None)
 
     try:
@@ -652,6 +680,7 @@ async def _publish_scheduled_post(post: dict[str, Any]) -> tuple[bool, str]:
                 photo=photo_file_id,
                 caption=caption_html,
                 parse_mode="HTML",
+                reply_markup=build_channel_post_keyboard(),
             )
 
             await asyncio.to_thread(mark_post_published, post_id, sent.message_id)
@@ -806,6 +835,7 @@ async def handle_opencycle_callback(callback: types.CallbackQuery):
                 ),
                 caption=draft["caption"],
                 parse_mode="HTML",
+                reply_markup=build_channel_post_keyboard(),
             )
             draft["status"] = "published"
             if _admin_editing_draft_id.get(ADMIN_ID) == draft_id:
@@ -871,12 +901,19 @@ async def handle_opencycle_callback(callback: types.CallbackQuery):
 
         try:
             title = _extract_short_draft_title(draft)
+            base_metadata = draft.get("metadata") or extract_bike_metadata(
+                draft.get("parsed_data") or {},
+                draft.get("source_text", ""),
+            )
+            metadata = sync_metadata_from_caption(base_metadata, draft["caption"])
+            draft["metadata"] = metadata
             _, slot_msk, total_pending = await asyncio.to_thread(
                 enqueue_post,
                 draft["chat_id"],
                 photo_file_id,
                 draft["caption"],
                 title,
+                metadata=metadata,
             )
 
             draft["status"] = "queued"

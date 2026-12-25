@@ -69,10 +69,31 @@ HEIGHT_BUCKETS: tuple[tuple[int, int, str], ...] = (
     (190, 200, "#190_200cm"),
 )
 
+# Синхронизированные с Mini App (index.html, quiz.js) классы велосипедов
+# Порядок задаёт приоритет при определении основного bike_type (от наиболее специфичного к общему)
+CANONICAL_BIKE_TYPES: tuple[str, ...] = (
+    "туринг",
+    "гравел",
+    "кроссач",
+    "аэрошоссер",
+    "гоночныйэндуранс",
+    "эндуранс",
+    "шоссер",
+)
+
 # Канонические хэштеги классов байка
 ALLOWED_CLASS_TAGS: dict[str, str] = {
+    "туринг": "#туринг",
+    "туринговый": "#туринг",
+    "touring": "#туринг",
+    "байкпакинг": "#туринг",
+    "bikepacking": "#туринг",
+    "экспедиционный": "#туринг",
+    "рандоннер": "#туринг",
     "гравел": "#гравел",
     "грэвел": "#гравел",
+    "гравийник": "#гравел",
+    "гравийный": "#гравел",
     "gravel": "#гравел",
     "гоночныйэндуранс": "#гоночныйэндуранс",
     "гоночный эндуранс": "#гоночныйэндуранс",
@@ -206,6 +227,7 @@ class PreparedBikePost:
     caption: str
     photo_bytes: bytes
     parsed_data: dict[str, Any]
+    metadata: dict[str, Any] | None = None
 
 
 def get_gemini_api_key() -> str:
@@ -457,6 +479,116 @@ def normalize_class_hashtags(bike_classes: list[str] | str | None) -> list[str]:
     return result[:2] if result else ["#шоссер"]
 
 
+ELECTRONIC_DRIVETRAIN_RE = re.compile(
+    r"(?:#электро|\b(?:di2|axs|etap|eps|wheeltop|eds|l-?twoo\s*e(?:rx|gr)|erx|egr|электро(?:нн\w*)?|electronic)\b)",
+    re.IGNORECASE,
+)
+
+NON_CARBON_FRAME_RE = re.compile(
+    r"\b(?:алюмин\w*|аллюмин\w*|alloy|alumin\w*|aluxx|smartform|caad|хромол\w*|cr-?mo|chromoly|сталь\w*|steel|титан\w*|titanium)\b",
+    re.IGNORECASE,
+)
+
+CARBON_FRAME_RE = re.compile(
+    r"\b(?:карбон\w*|carbon|composite|oclv|fact\s*\d+r?|toray\w*|t700|t800|t1000|t1100|hmf|hmx|cf\s*slx?|cfr|slr\s*carbon)\b",
+    re.IGNORECASE,
+)
+
+TOURING_HINTS_RE = re.compile(
+    r"\b(?:туринг\w*|touring|байкпакинг\w*|bikepack\w*|экспедицион\w*|рандонн\w*|randonneur|disc\s*trucker|long\s*haul\s*trucker|kona\s*sutra|hobootleg|bridge\s*club|awol|520\s*grando|four\s*corners|marathon\s*tour)\b",
+    re.IGNORECASE,
+)
+
+
+def detect_is_electronic(
+    groupset_text: str | None = "",
+    source_text: str = "",
+    llm_is_electronic: Any = None,
+) -> bool:
+    """Определяет наличие электронной трансмиссии (Di2 / AXS / EPS / WheelTop / L-TWOO eRX)."""
+    if isinstance(llm_is_electronic, bool) and llm_is_electronic:
+        return True
+    combined = f"{groupset_text or ''} {source_text or ''}"
+    return bool(ELECTRONIC_DRIVETRAIN_RE.search(combined))
+
+
+def detect_is_carbon(
+    spec_frameset: str | None = "",
+    bike_type_title: str | None = "",
+    headline: str | None = "",
+    llm_is_carbon: Any = None,
+) -> bool:
+    """Определяет, карбоновая ли рама/фреймсет (не путая алюминиевую раму с карбоновой вилкой)."""
+    frame_text = f"{bike_type_title or ''} {headline or ''} {spec_frameset or ''}".strip()
+    if frame_text:
+        # Убираем упоминания карбоновой вилки, чтобы не засчитать алюминиевый/стальной фреймсет за карбон
+        without_carbon_fork = re.sub(
+            r"карбонов\w*\s+вилк\w*|carbon\s+fork",
+            " ",
+            frame_text,
+            flags=re.IGNORECASE,
+        )
+        if NON_CARBON_FRAME_RE.search(without_carbon_fork):
+            return False
+        if CARBON_FRAME_RE.search(without_carbon_fork):
+            return True
+    if isinstance(llm_is_carbon, bool):
+        return llm_is_carbon
+    if isinstance(llm_is_carbon, str) and llm_is_carbon.strip().lower() in ("true", "false"):
+        return llm_is_carbon.strip().lower() == "true"
+    return False
+
+
+def resolve_bike_type(
+    bike_type: str | None = None,
+    bike_classes: list[str] | str | None = None,
+    bike_type_title: str | None = None,
+    model: str | None = None,
+    spec_frameset: str | None = None,
+    source_text: str = "",
+) -> str:
+    """Синхронизирует класс байка с Mini App (туринг, гравел, кроссач, аэрошоссер, гоночныйэндуранс, эндуранс, шоссер).
+
+    Чётко различает туринги/байкпакинг ('туринг') и гравийники ('гравел').
+    """
+    candidates: list[str] = []
+
+    def _collect(raw_val: Any) -> None:
+        if not raw_val:
+            return
+        items = [raw_val] if isinstance(raw_val, str) else list(raw_val)
+        for item in items:
+            clean = str(item or "").strip().lower().lstrip("#")
+            if not clean:
+                continue
+            mapped = ALLOWED_CLASS_TAGS.get(clean)
+            if not mapped:
+                for k, v in ALLOWED_CLASS_TAGS.items():
+                    if k in clean:
+                        mapped = v
+                        break
+            if mapped:
+                canonical = mapped.lstrip("#")
+                if canonical not in candidates:
+                    candidates.append(canonical)
+
+    # 1. Явные туринг/байкпакинг маркеры в модели, заголовке или исходном посте
+    combined_hint = f"{bike_type or ''} {bike_type_title or ''} {model or ''} {spec_frameset or ''} {source_text or ''}"
+    if TOURING_HINTS_RE.search(combined_hint):
+        candidates.append("туринг")
+
+    _collect(bike_type)
+    _collect(bike_classes)
+    _collect(bike_type_title)
+
+    # Возвращаем наиболее специфичный класс по каноническому приоритету
+    for canonical in CANONICAL_BIKE_TYPES:
+        if canonical in candidates:
+            return canonical
+
+    return "шоссер"
+
+
 def detect_drivetrain_hashtags(
     groupset_text: str | None,
     source_text: str = "",
@@ -474,10 +606,7 @@ def detect_drivetrain_hashtags(
         if "#sram" not in tags:
             tags.append("#sram")
 
-    electronic_detected = bool(is_electronic) or bool(
-        re.search(r"\b(?:di2|axs|etap|eps|eds|электро|electronic)\b", combined)
-    )
-    if electronic_detected:
+    if detect_is_electronic(groupset_text, source_text, is_electronic):
         tags.append("#электро")
     return tags
 
@@ -656,19 +785,183 @@ def rendered_caption_length(html_caption: str) -> int:
     return len(html.unescape(without_tags))
 
 
+def wrap_hashtag_footer_spoiler(escaped_html: str) -> str:
+    """Оборачивает нижний блок строк с хэштегами (#... / @LifeRideLife) в <tg-spoiler>...</tg-spoiler>.
+
+    Вызывается ПОСЛЕ html.escape, чтобы HTML-теги не были экранированы.
+    """
+    if not escaped_html or "<tg-spoiler>" in escaped_html:
+        return escaped_html
+
+    lines = escaped_html.splitlines()
+    end_idx = len(lines)
+    while end_idx > 0 and not lines[end_idx - 1].strip():
+        end_idx -= 1
+    if end_idx == 0:
+        return escaped_html
+
+    start_idx = end_idx
+    while start_idx > 0:
+        line = lines[start_idx - 1].strip()
+        if not line:
+            break
+        if line.startswith("#") or ("#" in line and "@LifeRideLife" in line):
+            start_idx -= 1
+        else:
+            break
+
+    if start_idx == end_idx:
+        return escaped_html
+
+    footer_block = "\n".join(lines[start_idx:end_idx])
+    wrapped_lines = lines[:start_idx] + [f"<tg-spoiler>{footer_block}</tg-spoiler>"] + lines[end_idx:]
+    return "\n".join(wrapped_lines)
+
+
 def prepare_edited_caption_html(raw_text: str) -> str:
     """Готовит вручную отредактированный админом текст под parse_mode='HTML'.
 
-    Если админ прислал обычный текст (без HTML-ссылок), безопасно экранирует спецсимволы
-    и восстанавливает кликабельные ссылки в подвале.
+    Если админ прислал обычный текст (без HTML-ссылок), безопасно экранирует спецсимволы,
+    восстанавливает кликабельные ссылки в подвале и оборачивает хэштеги в <tg-spoiler>.
     """
     text = (raw_text or "").strip()
     if "<a " in text and "</a>" in text:
-        return text
+        return wrap_hashtag_footer_spoiler(text)
     escaped = html.escape(text, quote=False)
     if FOOTER_LINKS_PLAIN in escaped:
         escaped = escaped.replace(FOOTER_LINKS_PLAIN, FOOTER_LINKS_HTML, 1)
-    return escaped
+    return wrap_hashtag_footer_spoiler(escaped)
+
+
+def extract_bike_metadata(data: dict[str, Any], source_text: str = "") -> dict[str, Any]:
+    """Формирует структурированные метаданные байка для черновика и таблицы lrl_scheduled_posts."""
+    final_price_rub = data.get("final_price_rub")
+    if final_price_rub is None:
+        supplier = data.get("supplier_price_rub") or extract_supplier_price_rub(source_text)
+        final_price_rub = apply_markup(supplier) if supplier else None
+
+    if data.get("height_adjusted") and data.get("height_min") is not None:
+        height_min, height_max = adjust_rider_height_range(
+            data.get("height_min"),
+            data.get("height_max"),
+            already_adjusted=True,
+        )
+    else:
+        raw_h_min = (
+            data.get("manufacturer_height_min")
+            if data.get("manufacturer_height_min") is not None
+            else data.get("height_min")
+        )
+        raw_h_max = (
+            data.get("manufacturer_height_max")
+            if data.get("manufacturer_height_max") is not None
+            else data.get("height_max")
+        )
+        height_min, height_max = adjust_rider_height_range(
+            raw_h_min,
+            raw_h_max,
+            already_adjusted=False,
+        )
+
+    spec_frameset = str(data.get("spec_frameset") or "")
+    spec_groupset = str(data.get("spec_groupset") or "")
+    bike_type_title = str(data.get("bike_type_title") or "")
+    headline = str(data.get("headline") or "")
+
+    bike_type = resolve_bike_type(
+        bike_type=data.get("bike_type"),
+        bike_classes=data.get("bike_classes"),
+        bike_type_title=bike_type_title,
+        model=str(data.get("model") or ""),
+        spec_frameset=spec_frameset,
+        source_text=source_text,
+    )
+    is_electronic = detect_is_electronic(
+        groupset_text=spec_groupset,
+        source_text=source_text,
+        llm_is_electronic=data.get("is_electronic"),
+    )
+    is_carbon = detect_is_carbon(
+        spec_frameset=spec_frameset,
+        bike_type_title=bike_type_title,
+        headline=headline,
+        llm_is_carbon=data.get("is_carbon"),
+    )
+
+    return {
+        "height_min": int(height_min) if height_min is not None else None,
+        "height_max": int(height_max) if height_max is not None else None,
+        "price_rub": int(final_price_rub) if final_price_rub is not None else None,
+        "bike_type": bike_type,
+        "is_electronic": bool(is_electronic),
+        "is_carbon": bool(is_carbon),
+    }
+
+
+def sync_metadata_from_caption(
+    metadata: dict[str, Any] | None,
+    caption_html: str,
+) -> dict[str, Any]:
+    """Актуализирует price_rub, рост, класс и флаги метаданных после ручной правки текста/цены."""
+    updated = dict(metadata or {})
+    plain = html.unescape(re.sub(r"<[^>]+>", "", caption_html or ""))
+
+    # 1. Цена из строки '💰 Цена: ... р.' (или общего парсера цены)
+    price_line = re.search(
+        r"💰\s*Цена:\s*(\d{1,3}(?:[\s\u00a0\.]\d{3})+|\d{5,7})",
+        plain,
+        flags=re.IGNORECASE,
+    )
+    if price_line:
+        digits = re.sub(r"[^\d]", "", price_line.group(1))
+        if digits:
+            updated["price_rub"] = int(digits)
+    else:
+        parsed_price = extract_supplier_price_rub(plain)
+        if parsed_price is not None:
+            updated["price_rub"] = parsed_price
+
+    # 2. Рост из строки '🧍 На рост: X–Y± см' или заголовка 'на рост X–Y см'
+    height_match = re.search(
+        r"(?:🧍\s*На\s+рост:|на\s+рост)\s*(\d{3})\s*[-–—]\s*(\d{3})",
+        plain,
+        flags=re.IGNORECASE,
+    )
+    if height_match:
+        h_min, h_max = int(height_match.group(1)), int(height_match.group(2))
+        if h_min > h_max:
+            h_min, h_max = h_max, h_min
+        updated["height_min"] = h_min
+        updated["height_max"] = h_max
+
+    # 3. Класс байка по хэштегам в обновлённом тексте (если присутствуют канонические теги)
+    found_tags = re.findall(r"#[a-zA-Z0-9_а-яА-ЯёЁ]+", plain)
+    class_tags_in_caption = [
+        t for t in found_tags if t.lower().lstrip("#") in ALLOWED_CLASS_TAGS
+    ]
+    if class_tags_in_caption:
+        updated["bike_type"] = resolve_bike_type(bike_classes=class_tags_in_caption)
+
+    # 4. Электронная трансмиссия по строке группы или тегу #электро
+    group_match = re.search(r"[–—-]\s*группа:\s*([^\n;]+)", plain, flags=re.IGNORECASE)
+    if group_match or "#электро" in plain.lower():
+        group_str = group_match.group(1) if group_match else ""
+        updated["is_electronic"] = detect_is_electronic(
+            groupset_text=group_str,
+            source_text="#электро" if "#электро" in plain.lower() else "",
+        )
+
+    # 5. Карбоновый фреймсет по строке фреймсета и заголовку
+    first_line = next((ln.strip() for ln in plain.splitlines() if ln.strip()), "")
+    frame_match = re.search(r"[–—-]\s*фреймсет:\s*([^\n;]+)", plain, flags=re.IGNORECASE)
+    if frame_match or first_line:
+        updated["is_carbon"] = detect_is_carbon(
+            spec_frameset=frame_match.group(1) if frame_match else "",
+            headline=first_line,
+            llm_is_carbon=updated.get("is_carbon"),
+        )
+
+    return updated
 
 
 def format_post_caption(data: dict[str, Any], source_text: str = "") -> str:
@@ -789,13 +1082,25 @@ def format_post_caption(data: dict[str, Any], source_text: str = "") -> str:
         (data.get("info_summary") or "Сбалансированный байк для тренировок, объёмных выездов и быстрых стартов.").strip()
     ).rstrip(".🏁 ")
 
-    # Хэштеги
+    # Хэштеги (учитываем и resolved bike_type, чтобы #туринг/#гравел не терялись)
+    resolved_type = resolve_bike_type(
+        bike_type=data.get("bike_type"),
+        bike_classes=data.get("bike_classes"),
+        bike_type_title=data.get("bike_type_title"),
+        model=model_name,
+        spec_frameset=spec_frameset,
+        source_text=source_text,
+    )
+    raw_classes = data.get("bike_classes")
+    class_list = [raw_classes] if isinstance(raw_classes, str) else list(raw_classes or [])
+    if resolved_type and all(resolved_type != str(c).strip().lower().lstrip("#") for c in class_list):
+        class_list.insert(0, resolved_type)
     hashtags_line = build_hashtags(
         final_price_rub=final_price_rub,
         availability_tag=availability_tag,
         height_min=height_min,
         height_max=height_max,
-        bike_classes=data.get("bike_classes"),
+        bike_classes=class_list,
         brand=brand,
         groupset_text=spec_groupset,
         source_text=source_text,
@@ -835,7 +1140,7 @@ def format_post_caption(data: dict[str, Any], source_text: str = "") -> str:
             f"🤝 Подбор велов и запчастей: @Piti4\n"
             f"➡️ Реализация ваших коней.\n"
             f"📲 {FOOTER_LINKS_HTML}\n\n"
-            f"{esc(hashtags_line)}"
+            f"<tg-spoiler>{esc(hashtags_line)}</tg-spoiler>"
         )
 
     caption = _assemble(spec_frameset, spec_groupset, spec_wheels, info_text)
@@ -1150,8 +1455,10 @@ def _build_analysis_prompt(source_text: str, use_google_search: bool = False) ->
         '  "spec_groupset": "Кратко группа, число скоростей и тормоза (до 75 символов, без точки в конце)",\n'
         '  "spec_wheels": "Кратко колёса/обода и покрышки (до 75 символов, без точки в конце)",\n'
         '  "info_summary": "1–2 ёмких предложения о профиле задач, характере байка и сценарии использования (для кого и где раскрывается) строго в тоне реального уровня комплектации по 4 уровням ниже. БЕЗ повторного перечисления деталей из «Комплектации»!",\n'
+        '  "bike_type": "Один основной класс строго из списка: туринг | гравел | кроссач | аэрошоссер | гоночныйэндуранс | эндуранс | шоссер (различай туринги/байкпакинг и гравийники)",\n'
         '  "bike_classes": ["шоссер", "аэрошоссер"],\n'
-        '  "is_electronic": false\n'
+        '  "is_electronic": false,\n'
+        '  "is_carbon": true\n'
         "}\n\n"
         "Калибровка тона и эпитетов для блока info_summary (ℹ️) — строго по реальному уровню байка:\n"
         "1. Начальный / базовый (алюминий или бюджетный карбон, трансмиссия Shimano Claris/Sora/Tiagra, SRAM Apex, базовые алюминиевые колёса):\n"
@@ -1174,7 +1481,8 @@ def _build_analysis_prompt(source_text: str, use_google_search: bool = False) ->
         "- manufacturer_height_min / manufacturer_height_max — официальный диапазон роста производителя (поправку +2–3 см к нижней границе код прибавит сам).\n"
         "- year — всегда старайся определить реальный модельный год (4 цифры) и поколение (generation), если у линейки есть поколения.\n"
         "- НЕ дублируй информацию между «Комплектацией» и «info_summary»: в spec_frameset раскрой технологии рамы и карбона, а в info_summary — 1–2 предложения про сценарий использования и характер байка без повторного перечисления деталей из «Комплектации».\n"
-        "- bike_classes — только из списка: гравел, гоночныйэндуранс, эндуранс, шоссер, кроссач, аэрошоссер.\n"
+        "- bike_type и bike_classes — только из списка: туринг, гравел, гоночныйэндуранс, эндуранс, шоссер, кроссач, аэрошоссер. Чётко различай туринги/байкпакинг (туринг) и гравийники (гравел).\n"
+        "- is_electronic — true, если электронная трансмиссия (Di2 / AXS / EPS / WheelTop / L-TWOO eRX); is_carbon — true только если сама рама карбоновая (не путай с карбоновой вилкой на алюминиевой/стальной раме).\n"
         "- В info_summary запрещены слова «отзыв»/«гайд» и хэштеги. Вся карточка должна уверенно укладываться до 1000 видимых символов.\n\n"
         f"ИСХОДНЫЙ ПОСТ:\n{source_text or '(текст отсутствует, определи по фото)'}"
     )
@@ -1297,6 +1605,13 @@ def analyze_post_with_gemini(
     parsed["availability_label"] = avail_label
     parsed["availability_tag"] = avail_tag
 
+    # Синхронизированные метаданные байка (для черновика и lrl_scheduled_posts)
+    metadata = extract_bike_metadata(parsed, source_text=source_text)
+    parsed["bike_type"] = metadata["bike_type"]
+    parsed["is_electronic"] = metadata["is_electronic"]
+    parsed["is_carbon"] = metadata["is_carbon"]
+    parsed["metadata"] = metadata
+
     return parsed
 
 
@@ -1307,16 +1622,20 @@ async def prepare_opencycle_post(
     source_text: str,
     source_image_bytes: bytes,
 ) -> PreparedBikePost:
-    """Анализирует пост через Gemini и возвращает готовый HTML-текст с исходным фото как есть."""
+    """Анализирует пост через Gemini и возвращает готовый HTML-текст, исходное фото и метаданные."""
     parsed_result = await asyncio.to_thread(
         analyze_post_with_gemini, source_text, source_image_bytes
     )
     caption = format_post_caption(parsed_result, source_text=source_text)
+    metadata = parsed_result.get("metadata") or extract_bike_metadata(
+        parsed_result, source_text=source_text
+    )
 
     return PreparedBikePost(
         caption=caption,
         photo_bytes=source_image_bytes,
         parsed_data=parsed_result,
+        metadata=metadata,
     )
 
 
