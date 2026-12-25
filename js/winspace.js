@@ -8,12 +8,14 @@ function openWinspaceCatalog(subCat = window.winspaceState.subCat, profile = win
   window.winspaceState.subCat = subCat;
   window.winspaceState.profile = profile;
 
-  // 1. Скрываем стандартные фильтры, кабинет и калькуляторы
+  // 1. Скрываем стандартные баннеры, фильтры, кабинет и калькуляторы
+  const topBannersDiv = document.getElementById('bikes-top-banners');
   const filtersDiv = document.getElementById('filters');
   const calcDiv = document.getElementById('size-calculator');
   const fititiDiv = document.getElementById('fititi-card');
   const cabinetDiv = document.getElementById('cabinet-section');
   const catalogDiv = document.getElementById('catalog');
+  if (topBannersDiv && topBannersDiv.style) topBannersDiv.style.display = 'none';
   if (filtersDiv) filtersDiv.style.display = 'none';
   if (calcDiv) calcDiv.style.display = 'none';
   if (fititiDiv) fititiDiv.style.display = 'none';
