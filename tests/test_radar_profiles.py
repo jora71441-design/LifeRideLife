@@ -499,10 +499,16 @@ class TestRadarNotificationAnd403Handling(unittest.TestCase):
 
             self.assertEqual(len(saved_payloads), 1)
             self.assertEqual(saved_payloads[0]["height_cm"], 179)
-            self.assertEqual(saved_payloads[0]["tasks"], ["байкпакинг"])
+            self.assertEqual(saved_payloads[0]["tasks"], ["bikepacking"])
             self.assertEqual(saved_payloads[0]["budget_max"], 250_000)
             self.assertIs(saved_payloads[0]["only_carbon"], True)
             self.assertNotIn(555, ib._radar_sessions)
+
+            # Проверяем отображение inseam_cm в /cabinet (если заполнен через Mini App)
+            cab_with_inseam = rp.format_cabinet_text({**saved_payloads[0], "inseam_cm": 82})
+            self.assertIn("Инсим: <b>82 см</b>", cab_with_inseam)
+            cab_without_inseam = rp.format_cabinet_text(saved_payloads[0])
+            self.assertNotIn("Инсим:", cab_without_inseam)
 
             final_text = cb_msg.edit_text.await_args.args[0]
             self.assertIn("Карбоновый гравел Canyon", final_text)

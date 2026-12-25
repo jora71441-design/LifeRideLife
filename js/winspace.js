@@ -8,13 +8,17 @@ function openWinspaceCatalog(subCat = window.winspaceState.subCat, profile = win
   window.winspaceState.subCat = subCat;
   window.winspaceState.profile = profile;
 
-  // 1. Скрываем стандартные фильтры и калькуляторы
+  // 1. Скрываем стандартные фильтры, кабинет и калькуляторы
   const filtersDiv = document.getElementById('filters');
   const calcDiv = document.getElementById('size-calculator');
   const fititiDiv = document.getElementById('fititi-card');
+  const cabinetDiv = document.getElementById('cabinet-section');
+  const catalogDiv = document.getElementById('catalog');
   if (filtersDiv) filtersDiv.style.display = 'none';
   if (calcDiv) calcDiv.style.display = 'none';
   if (fititiDiv) fititiDiv.style.display = 'none';
+  if (cabinetDiv) cabinetDiv.style.display = 'none';
+  if (catalogDiv) catalogDiv.style.display = 'grid';
 
   // Снимаем активную подсветку с главных вкладок
   document.querySelectorAll('.tab-btn').forEach(btn => btn.classList.remove('active'));

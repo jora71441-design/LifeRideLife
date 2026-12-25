@@ -261,13 +261,399 @@ function handleStartParamNavigation(startParam) {
     return true;
   }
 
-  if (['bikes', 'upgrade_kits', 'components', 'guides', 'reviews', 'winspace'].includes(startParam)) {
+  if (['bikes', 'cabinet', 'upgrade_kits', 'components', 'guides', 'reviews', 'winspace'].includes(startParam)) {
     hasHandledDeepLink = true;
     setCategory(startParam);
     return true;
   }
 
   return false;
+}
+
+// === КОНФИГ API И ЛИЧНЫЙ КАБИНЕТ («👤 Кабинет») ===
+
+const LRL_API_BASE_URL = window.LRL_API_BASE_URL || 'https://liferidelife.onrender.com';
+
+const CABINET_CLASS_LABELS = {
+  'шоссер': 'Шоссер',
+  'аэрошоссер': 'Аэрошоссер',
+  'эндуранс': 'Эндуранс',
+  'гоночныйэндуранс': 'Гоночный эндуранс',
+  'гравел': 'Гравел',
+  'кроссач': 'Кроссач',
+  'туринг': 'Туринг'
+};
+
+const CABINET_TASK_LABELS = {
+  bikepacking: '🎒 Байкпакинг',
+  'байкпакинг': '🎒 Байкпакинг',
+  long_distance: 'Длинные дистанции',
+  faster_asphalt: 'Быстрее на асфальте'
+};
+
+let cabinetState = {
+  loaded: false,
+  loading: false,
+  exists: false,
+  profile: null,
+  error: null,
+  toggling: false
+};
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function getTelegramInitData() {
+  return String(window.Telegram?.WebApp?.initData || tg?.initData || '').trim();
+}
+
+async function lrlApiFetch(path, options = {}) {
+  const initData = getTelegramInitData();
+  const headers = Object.assign(
+    { Accept: 'application/json' },
+    options.headers || {}
+  );
+  if (initData) {
+    headers['X-Telegram-Init-Data'] = initData;
+  }
+  if (options.body && !headers['Content-Type']) {
+    headers['Content-Type'] = 'application/json';
+  }
+
+  const response = await fetch(`${LRL_API_BASE_URL}${path}`, {
+    method: options.method || 'GET',
+    headers,
+    body: options.body
+  });
+  let data = null;
+  try {
+    data = await response.json();
+  } catch (e) {
+    data = null;
+  }
+  if (!response.ok || (data && data.ok === false)) {
+    const errMsg = (data && data.error) || `Ошибка сервера (${response.status})`;
+    const err = new Error(errMsg);
+    err.status = response.status;
+    throw err;
+  }
+  return data || {};
+}
+
+function formatCabinetBudget(budgetMax) {
+  if (!budgetMax || Number(budgetMax) <= 0) return 'Без ограничений';
+  return `до ${Number(budgetMax).toLocaleString('ru-RU')} ₽`;
+}
+
+function formatCabinetClassesAndTasks(profile) {
+  const items = [];
+  for (const bt of profile?.bike_types || []) {
+    const key = String(bt || '').trim().toLowerCase().replace(/^#/, '');
+    if (key) items.push(CABINET_CLASS_LABELS[key] || key);
+  }
+  for (const task of profile?.tasks || []) {
+    const key = String(task || '').trim().toLowerCase();
+    if (key) items.push(CABINET_TASK_LABELS[key] || key);
+  }
+  return items.length > 0 ? Array.from(new Set(items)).join(', ') : 'Любой класс';
+}
+
+function formatCabinetPreferences(profile) {
+  const prefs = [];
+  if (profile?.only_carbon) prefs.push('Только карбон');
+  if (profile?.only_electronic) prefs.push('Только электроника');
+  return prefs.length > 0 ? prefs.join(', ') : 'Без особых требований';
+}
+
+function renderCabinetView() {
+  const container = document.getElementById('cabinet-section');
+  if (!container) return;
+
+  const certCardHtml = `
+    <div class="cabinet-card cabinet-card-cert">
+      <div class="cabinet-card-header">
+        <h3 class="cabinet-card-title">🎁 Клубный сертификат Abhaz Band</h3>
+      </div>
+      <p class="cabinet-card-desc">
+        Доступен при покупке — бонусы и плюшки от клуба и партнёров.
+      </p>
+    </div>
+  `;
+
+  let radarBodyHtml = '';
+
+  if (cabinetState.loading && !cabinetState.loaded) {
+    radarBodyHtml = `
+      <div class="cabinet-card">
+        <div class="cabinet-card-header">
+          <h3 class="cabinet-card-title">📡 Мой Вело-радар</h3>
+        </div>
+        <p class="cabinet-card-desc">⏳ Загружаю твои параметры из помощника...</p>
+      </div>
+    `;
+  } else if (!getTelegramInitData() && !cabinetState.exists) {
+    radarBodyHtml = `
+      <div class="cabinet-card">
+        <div class="cabinet-card-header">
+          <h3 class="cabinet-card-title">📡 Мой Вело-радар</h3>
+        </div>
+        <p class="cabinet-card-desc" style="margin-bottom: 14px;">
+          Открой Mini App внутри Telegram-помощника Life Ride Life, чтобы синхронизировать «Вело-радар» и получать точечные уведомления о новых байках.
+        </p>
+        <div class="cabinet-actions">
+          <button type="button" class="cabinet-btn" onclick="openQuiz()">🎯 Настроить Вело-радар</button>
+        </div>
+      </div>
+    `;
+  } else if (cabinetState.error && !cabinetState.exists) {
+    radarBodyHtml = `
+      <div class="cabinet-card">
+        <div class="cabinet-card-header">
+          <h3 class="cabinet-card-title">📡 Мой Вело-радар</h3>
+        </div>
+        <p class="cabinet-card-desc" style="margin-bottom: 14px;">
+          ⚠️ ${escapeHtml(cabinetState.error)}
+        </p>
+        <div class="cabinet-actions">
+          <button type="button" class="cabinet-btn cabinet-btn-secondary" onclick="loadCabinetProfile(true)">🔄 Повторить загрузку</button>
+          <button type="button" class="cabinet-btn" onclick="openQuiz()">🎯 Настроить Вело-радар</button>
+        </div>
+      </div>
+    `;
+  } else if (!cabinetState.exists || !cabinetState.profile) {
+    radarBodyHtml = `
+      <div class="cabinet-card">
+        <div class="cabinet-card-header">
+          <h3 class="cabinet-card-title">📡 Мой Вело-радар</h3>
+        </div>
+        <p class="cabinet-card-desc" style="margin-bottom: 14px;">
+          Анкета ещё не заполнена. Укажи свой рост, задачи и бюджет — помощник подберёт подходящие велосипеды из наличия и первым пришлёт уведомление, когда появится твой вариант.
+        </p>
+        <div class="cabinet-actions">
+          <button type="button" class="cabinet-btn" onclick="openQuiz()">🎯 Настроить Вело-радар</button>
+        </div>
+      </div>
+    `;
+  } else {
+    const p = cabinetState.profile;
+    const isActive = Boolean(p.radar_active);
+    const statusClass = isActive ? 'is-active' : 'is-paused';
+    const statusText = isActive ? '🟢 Активен' : '⏸ На паузе';
+    const toggleBtnClass = isActive ? 'cabinet-btn-pause' : 'cabinet-btn-resume';
+    const toggleBtnText = cabinetState.toggling
+      ? '⏳ Обновляю...'
+      : (isActive ? '⏸ Пауза радара' : '▶️ Включить радар');
+
+    const heightVal = p.height_cm ? `${escapeHtml(p.height_cm)} см` : 'Не указан';
+    const inseamBlock = p.inseam_cm
+      ? `
+          <div class="cabinet-param-item">
+            <span class="cabinet-param-label">Инсим</span>
+            <span class="cabinet-param-value">${escapeHtml(p.inseam_cm)} см</span>
+          </div>
+        `
+      : '';
+    const heightSpanClass = p.inseam_cm ? '' : 'full';
+
+    radarBodyHtml = `
+      <div class="cabinet-card">
+        <div class="cabinet-card-header">
+          <h3 class="cabinet-card-title">📡 Мой Вело-радар</h3>
+          <span class="cabinet-status-pill ${statusClass}">${statusText}</span>
+        </div>
+
+        <div class="cabinet-params-grid">
+          <div class="cabinet-param-item ${heightSpanClass}">
+            <span class="cabinet-param-label">Рост</span>
+            <span class="cabinet-param-value">${heightVal}</span>
+          </div>
+          ${inseamBlock}
+          <div class="cabinet-param-item full">
+            <span class="cabinet-param-label">Классы и задачи</span>
+            <span class="cabinet-param-value">${escapeHtml(formatCabinetClassesAndTasks(p))}</span>
+          </div>
+          <div class="cabinet-param-item full">
+            <span class="cabinet-param-label">Бюджет</span>
+            <span class="cabinet-param-value">${escapeHtml(formatCabinetBudget(p.budget_max))}</span>
+          </div>
+          <div class="cabinet-param-item full">
+            <span class="cabinet-param-label">Пожелания</span>
+            <span class="cabinet-param-value">${escapeHtml(formatCabinetPreferences(p))}</span>
+          </div>
+        </div>
+
+        ${cabinetState.error ? `<p class="cabinet-card-desc" style="color: #fca5a5; margin-bottom: 10px;">⚠️ ${escapeHtml(cabinetState.error)}</p>` : ''}
+
+        <div class="cabinet-actions">
+          <button type="button" class="cabinet-btn ${toggleBtnClass}" onclick="toggleCabinetRadar()" ${cabinetState.toggling ? 'disabled' : ''}>
+            ${toggleBtnText}
+          </button>
+          <button type="button" class="cabinet-btn cabinet-btn-secondary" onclick="openQuizFromCabinet()">
+            🎯 Обновить параметры
+          </button>
+          <button type="button" class="cabinet-btn" onclick="applyCabinetProfileToCatalog()">
+            🔍 Показать подходящие в наличии
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
+  container.innerHTML = certCardHtml + radarBodyHtml;
+}
+
+let cabinetLoadPromise = null;
+
+async function loadCabinetProfile(force = false) {
+  if (cabinetState.loading && cabinetLoadPromise) {
+    return cabinetLoadPromise;
+  }
+  if (cabinetState.loaded && !force) {
+    renderCabinetView();
+    return;
+  }
+
+  if (!getTelegramInitData()) {
+    cabinetState.loaded = true;
+    cabinetState.loading = false;
+    renderCabinetView();
+    return;
+  }
+
+  cabinetState.loading = true;
+  cabinetState.error = null;
+  renderCabinetView();
+
+  cabinetLoadPromise = (async () => {
+    try {
+      const data = await lrlApiFetch('/api/profile', { method: 'GET' });
+      cabinetState.loaded = true;
+      cabinetState.exists = Boolean(data.exists && data.profile);
+      cabinetState.profile = data.profile || null;
+      window.lrlUserProfile = cabinetState.profile;
+    } catch (err) {
+      cabinetState.error = err.message || 'Не удалось загрузить профиль.';
+    } finally {
+      cabinetState.loading = false;
+      cabinetLoadPromise = null;
+      renderCabinetView();
+    }
+  })();
+
+  return cabinetLoadPromise;
+}
+
+async function toggleCabinetRadar() {
+  if (cabinetState.toggling || !cabinetState.profile) return;
+  cabinetState.toggling = true;
+  cabinetState.error = null;
+  renderCabinetView();
+
+  try {
+    const nextState = !Boolean(cabinetState.profile.radar_active);
+    const data = await lrlApiFetch('/api/profile/toggle', {
+      method: 'POST',
+      body: JSON.stringify({ radar_active: nextState })
+    });
+    if (data.profile) {
+      cabinetState.profile = data.profile;
+    } else {
+      cabinetState.profile = Object.assign({}, cabinetState.profile, {
+        radar_active: Boolean(data.radar_active)
+      });
+    }
+    cabinetState.exists = true;
+    window.lrlUserProfile = cabinetState.profile;
+  } catch (err) {
+    cabinetState.error = err.message || 'Не удалось переключить статус радара.';
+  } finally {
+    cabinetState.toggling = false;
+    renderCabinetView();
+  }
+}
+
+function updateCabinetProfileFromSave(savedProfile) {
+  if (!savedProfile) return;
+  cabinetState.loaded = true;
+  cabinetState.loading = false;
+  cabinetState.exists = true;
+  cabinetState.error = null;
+  cabinetState.profile = savedProfile;
+  window.lrlUserProfile = savedProfile;
+  renderCabinetView();
+}
+
+function openQuizFromCabinet() {
+  if (typeof window.openQuiz === 'function') {
+    window.openQuiz(cabinetState.profile || null);
+  }
+}
+
+function applyCabinetProfileToCatalog(profileArg) {
+  const profile = profileArg || cabinetState.profile;
+  setCategory('bikes');
+  if (!profile) return;
+
+  const tagsToSelect = ['#вналичии'];
+
+  const h = Number(profile.height_cm);
+  if (h >= 140 && h <= 215) {
+    if (h < 160) tagsToSelect.push('#150_160cm');
+    else if (h < 170) tagsToSelect.push('#160_170cm');
+    else if (h < 180) tagsToSelect.push('#170_180cm');
+    else if (h < 190) tagsToSelect.push('#180_190cm');
+    else tagsToSelect.push('#190_200cm');
+  }
+
+  const catalogClassSet = new Set([
+    'гравел',
+    'шоссер',
+    'эндуранс',
+    'гоночныйэндуранс',
+    'аэрошоссер',
+    'кроссач'
+  ]);
+  let pickedClass = '';
+  for (const bt of profile.bike_types || []) {
+    const clean = String(bt || '').trim().toLowerCase().replace(/^#/, '');
+    if (catalogClassSet.has(clean)) {
+      pickedClass = `#${clean}`;
+      break;
+    }
+  }
+  if (!pickedClass && (profile.tasks || []).some(t => ['bikepacking', 'байкпакинг'].includes(String(t).toLowerCase()))) {
+    pickedClass = '#гравел';
+  }
+  if (pickedClass) tagsToSelect.push(pickedClass);
+
+  const bMax = Number(profile.budget_max);
+  if (bMax > 0) {
+    if (bMax <= 150000) tagsToSelect.push('#0_150к');
+    else if (bMax <= 250000) tagsToSelect.push('#150_250к');
+    else if (bMax <= 400000) tagsToSelect.push('#250_400к');
+    else if (bMax <= 600000) tagsToSelect.push('#400_600к');
+  }
+
+  if (profile.only_electronic) {
+    tagsToSelect.push('#электро');
+  }
+
+  selectedTags.clear();
+  for (const tag of tagsToSelect) {
+    applyTagSelection(selectedTags, tag, getFilterGroup(tag));
+  }
+  syncFilterPillsUI();
+  renderCatalog();
+
+  const catalogEl = document.getElementById('catalog');
+  if (catalogEl) {
+    catalogEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
 }
 
 // Переключение главных категорий
@@ -296,12 +682,26 @@ function setCategory(cat) {
   });
 
   const filtersDiv = document.getElementById('filters');
-  if (filtersDiv) {
+  if (filtersDiv && filtersDiv.style) {
     filtersDiv.style.display = (cat === 'bikes') ? 'block' : 'none';
   }
 
   const calcDiv = document.getElementById('size-calculator');
   const fititiDiv = document.getElementById('fititi-card');
+  const cabinetDiv = document.getElementById('cabinet-section');
+  const catalogDiv = document.getElementById('catalog');
+
+  if (cat === 'cabinet') {
+    if (calcDiv && calcDiv.style) calcDiv.style.display = 'none';
+    if (fititiDiv && fititiDiv.style) fititiDiv.style.display = 'none';
+    if (catalogDiv && catalogDiv.style) catalogDiv.style.display = 'none';
+    if (cabinetDiv && cabinetDiv.style) cabinetDiv.style.display = 'flex';
+    loadCabinetProfile();
+    return;
+  }
+
+  if (cabinetDiv && cabinetDiv.style) cabinetDiv.style.display = 'none';
+  if (catalogDiv && catalogDiv.style) catalogDiv.style.display = 'grid';
 
   if (cat === 'guides') {
     if (calcDiv) {
@@ -396,6 +796,8 @@ function renderCatalog() {
   const catalogEl = document.getElementById('catalog');
   if (!catalogEl) return;
 
+  if (currentCategory === 'cabinet') return;
+
   if (!postsData || postsData.length === 0) {
     catalogEl.innerHTML = '<div class="status-msg">⏳ Загрузка базы товаров...</div>';
     return;
@@ -457,6 +859,7 @@ function renderCatalog() {
 }
 
 // ЭКСПОРТ В ГЛОБАЛЬНУЮ ОБЛАСТЬ ВИДИМОСТИ WINDOW ДЛЯ HTML ONCLICK
+window.LRL_API_BASE_URL = LRL_API_BASE_URL;
 window.postsData = postsData;
 window.selectedTags = selectedTags;
 window.currentBikeType = currentBikeType;
@@ -472,6 +875,14 @@ window.applyTagSelection = applyTagSelection;
 window.filterPosts = filterPosts;
 window.getStartParam = getStartParam;
 window.handleStartParamNavigation = handleStartParamNavigation;
+window.getTelegramInitData = getTelegramInitData;
+window.lrlApiFetch = lrlApiFetch;
+window.loadCabinetProfile = loadCabinetProfile;
+window.renderCabinetView = renderCabinetView;
+window.toggleCabinetRadar = toggleCabinetRadar;
+window.updateCabinetProfileFromSave = updateCabinetProfileFromSave;
+window.openQuizFromCabinet = openQuizFromCabinet;
+window.applyCabinetProfileToCatalog = applyCabinetProfileToCatalog;
 
 // Надежный запуск: если DOM уже готов — стартуем сразу, если нет — ждем DOMContentLoaded
 if (document.readyState === 'loading') {

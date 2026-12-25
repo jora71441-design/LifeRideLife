@@ -6,9 +6,12 @@ opencycle_pipeline.py / supabase_queue.py без тяжёлых внешних �
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import html
 import json
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -30,11 +33,17 @@ from supabase_queue import get_supabase_config, is_supabase_configured
 PROFILES_TABLE_NAME = "lrl_user_profiles"
 MIN_HEIGHT_CM = 140
 MAX_HEIGHT_CM = 215
+MIN_INSEAM_CM = 50
+MAX_INSEAM_CM = 115
 HEIGHT_TOLERANCE_CM = 2
 BUDGET_FLEX_PERCENT = 110  # +10% люфт бюджета (price_rub * 100 <= budget_max * 110)
+INIT_DATA_MAX_AGE_SECONDS = 86400
 
-BIKEPACKING_TASK_KEY = "байкпакинг"
+BIKEPACKING_TASK_KEY = "bikepacking"
 BIKEPACKING_MATCH_TYPES = frozenset({"гравел", "туринг"})
+
+ALLOWED_SURFACES = frozenset({"road", "asphalt_gravel", "gravel_asphalt", "gravel"})
+ALLOWED_RIDING_STYLES = frozenset({"comfort_endurance", "sport_endurance", "race"})
 
 # Синхронизировано с opencycle_pipeline.py и Mini App (короткий ASCII-код -> (канонический класс, подпись))
 RADAR_CLASS_OPTIONS: tuple[tuple[str, str, str], ...] = (
@@ -54,7 +63,11 @@ RADAR_TASK_OPTIONS: tuple[tuple[str, str, str], ...] = (
     ("bikepacking", BIKEPACKING_TASK_KEY, "🎒 Байкпакинг"),
 )
 TASK_CODE_TO_VALUE: dict[str, str] = {code: val for code, val, _ in RADAR_TASK_OPTIONS}
-TASK_VALUE_TO_LABEL: dict[str, str] = {val: label for _, val, label in RADAR_TASK_OPTIONS}
+TASK_VALUE_TO_LABEL: dict[str, str] = {
+    BIKEPACKING_TASK_KEY: "🎒 Байкпакинг",
+    "long_distance": "Длинные дистанции",
+    "faster_asphalt": "Быстрее на асфальте",
+}
 
 RADAR_BUDGET_OPTIONS: tuple[tuple[str, int | None, str], ...] = (
     ("150000", 150_000, "до 150 000 ₽"),
@@ -62,6 +75,94 @@ RADAR_BUDGET_OPTIONS: tuple[tuple[str, int | None, str], ...] = (
     ("400000", 400_000, "до 400 000 ₽"),
     ("none", None, "Без ограничений"),
 )
+
+
+# --- Проверка подписи Telegram WebApp initData (HMAC-SHA256) ---
+
+
+def verify_telegram_init_data(
+    init_data: str,
+    bot_token: str,
+    *,
+    max_age_seconds: int = INIT_DATA_MAX_AGE_SECONDS,
+    now_ts: int | None = None,
+) -> dict[str, Any]:
+    """Проверяет подпись Telegram.WebApp.initData через HMAC-SHA256 (BOT_TOKEN).
+
+    Возвращает словарь с проверенными полями telegram_id, username, first_name, auth_date, user.
+    При любой ошибке подписи, формата или истечения срока выбрасывает ValueError.
+    """
+    raw_init = (init_data or "").strip()
+    token = (bot_token or "").strip()
+    if not raw_init:
+        raise ValueError("Отсутствуют данные авторизации Telegram initData.")
+    if not token:
+        raise ValueError("Сервер не настроен: отсутствует токен помощника.")
+
+    pairs = urllib.parse.parse_qsl(raw_init, keep_blank_values=True, strict_parsing=False)
+    if not pairs:
+        raise ValueError("Некорректный формат Telegram initData.")
+
+    received_hash = ""
+    check_parts: list[str] = []
+    params_map: dict[str, str] = {}
+    for key, val in pairs:
+        if key == "hash":
+            received_hash = val
+        else:
+            check_parts.append(f"{key}={val}")
+            params_map[key] = val
+
+    if not received_hash:
+        raise ValueError("В initData отсутствует поле hash.")
+
+    check_parts.sort()
+    data_check_string = "\n".join(check_parts)
+
+    secret_key = hmac.new(b"WebAppData", token.encode("utf-8"), hashlib.sha256).digest()
+    expected_hash = hmac.new(
+        secret_key,
+        data_check_string.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+    if not hmac.compare_digest(expected_hash, received_hash.lower()):
+        raise ValueError("Недействительная подпись Telegram initData.")
+
+    auth_date_int: int | None = None
+    if "auth_date" in params_map and params_map["auth_date"]:
+        try:
+            auth_date_int = int(params_map["auth_date"])
+        except ValueError as e:
+            raise ValueError("Некорректное поле auth_date в initData.") from e
+        if max_age_seconds > 0:
+            current_ts = int(time.time()) if now_ts is None else int(now_ts)
+            if current_ts - auth_date_int > max_age_seconds:
+                raise ValueError("Срок действия сессии Telegram initData истёк.")
+
+    user_raw = params_map.get("user")
+    if not user_raw:
+        raise ValueError("В initData отсутствуют данные пользователя.")
+    try:
+        user_obj = json.loads(user_raw)
+    except json.JSONDecodeError as e:
+        raise ValueError("Некорректный JSON пользователя в initData.") from e
+
+    if not isinstance(user_obj, dict) or not user_obj.get("id"):
+        raise ValueError("В initData отсутствует telegram_id пользователя.")
+
+    try:
+        telegram_id = int(user_obj["id"])
+    except (TypeError, ValueError) as e:
+        raise ValueError("Некорректный telegram_id в initData.") from e
+
+    return {
+        "telegram_id": telegram_id,
+        "username": (str(user_obj.get("username") or "").lstrip("@") or None),
+        "first_name": (str(user_obj.get("first_name") or "").strip() or None),
+        "auth_date": auth_date_int,
+        "user": user_obj,
+    }
 
 
 # --- HTTP/REST-клиент Supabase для lrl_user_profiles ---
@@ -162,6 +263,16 @@ def upsert_user_profile(profile: dict[str, Any]) -> dict[str, Any]:
         "updated_at": now_iso,
     }
 
+    if "inseam_cm" in profile:
+        inseam_raw = profile.get("inseam_cm")
+        payload["inseam_cm"] = int(inseam_raw) if inseam_raw not in (None, "", 0) else None
+    if "surface" in profile:
+        surface_clean = str(profile.get("surface") or "").strip().lower()
+        payload["surface"] = surface_clean if surface_clean in ALLOWED_SURFACES else None
+    if "riding_style" in profile:
+        style_clean = str(profile.get("riding_style") or "").strip().lower()
+        payload["riding_style"] = style_clean if style_clean in ALLOWED_RIDING_STYLES else None
+
     rows = _profiles_request(
         "POST",
         query_params={"on_conflict": "telegram_id"},
@@ -258,7 +369,7 @@ def normalize_bike_type_value(raw: Any) -> str | None:
 
 
 def normalize_task_value(raw: Any) -> str | None:
-    """Приводит задачу к каноническому виду (например, 'байкпакинг')."""
+    """Приводит задачу к каноническому виду ('bikepacking', 'long_distance', 'faster_asphalt')."""
     if not raw:
         return None
     clean = str(raw).strip().lower().lstrip("#")
@@ -266,6 +377,10 @@ def normalize_task_value(raw: Any) -> str | None:
         return None
     if clean in ("bikepacking", "байкпакинг", "туризм и байкпакинг", "🎒 байкпакинг"):
         return BIKEPACKING_TASK_KEY
+    if clean in ("long_distance", "longdistance", "длинные дистанции"):
+        return "long_distance"
+    if clean in ("faster_asphalt", "fasterasphalt", "быстрее на асфальте"):
+        return "faster_asphalt"
     if clean in TASK_CODE_TO_VALUE:
         return TASK_CODE_TO_VALUE[clean]
     return clean
@@ -293,7 +408,7 @@ def match_post_to_profile(
     - Активность (если require_active=True): radar_active=True и is_blocked=False.
     - Рост: height_cm попадает в [height_min - 2, height_max + 2] (если задан рост у поста и профиля).
     - Класс / задачи: bike_type входит в bike_types пользователя, ИЛИ выбрана задача «Байкпакинг»
-      и bike_type — гравел/туринг. Если bike_types и tasks пустые — подходит любой класс.
+      и bike_type — гравел/туринг. Если bike_types и задача байкпакинга не заданы — подходит любой класс.
     - Бюджет: budget_max is None или price_rub <= budget_max * 1.10 (точная целочисленная проверка).
     - Флаги: only_carbon -> is_carbon=True; only_electronic -> is_electronic=True.
     """
@@ -327,7 +442,7 @@ def match_post_to_profile(
     user_tasks = {
         t for t in (normalize_task_value(x) for x in (profile.get("tasks") or [])) if t
     }
-    if user_types or user_tasks:
+    if user_types or BIKEPACKING_TASK_KEY in user_tasks:
         allowed_types = set(user_types)
         if BIKEPACKING_TASK_KEY in user_tasks:
             allowed_types.update(BIKEPACKING_MATCH_TYPES)
@@ -548,14 +663,17 @@ def format_cabinet_text(profile: dict[str, Any] | None) -> str:
     status_label = "🟢 Активен" if profile.get("radar_active") else "⏸ На паузе"
     height_val = profile.get("height_cm")
     height_str = f"{height_val} см" if height_val else "не указан"
+    inseam_val = profile.get("inseam_cm")
     classes_str = format_profile_classes_label(profile)
     budget_str = format_budget_label(profile.get("budget_max"))
     prefs_str = format_profile_preferences_label(profile)
 
+    lines.append(f"📡 <b>Вело-радар:</b> {status_label}")
+    lines.append(f"• Рост: <b>{html.escape(height_str)}</b>")
+    if inseam_val:
+        lines.append(f"• Инсим: <b>{html.escape(f'{inseam_val} см')}</b>")
     lines.extend(
         [
-            f"📡 <b>Вело-радар:</b> {status_label}",
-            f"• Рост: <b>{html.escape(height_str)}</b>",
             f"• Классы и задачи: <b>{html.escape(classes_str)}</b>",
             f"• Бюджет: <b>{html.escape(budget_str)}</b>",
             f"• Пожелания: <b>{html.escape(prefs_str)}</b>",
