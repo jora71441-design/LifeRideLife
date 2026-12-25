@@ -87,6 +87,189 @@ function openExternalLink(url) {
   }
 }
 
+const FILTER_GROUP_LIMITS = {
+  budget: 1,
+  availability: 1,
+  height: 2,
+  class: 1,
+  brand: 1,
+  drivetrain: 1
+};
+
+const AVAILABILITY_TAGS = new Set(['#вналичии', '#подвыкуп', '#подзаказ']);
+const CLASS_TAGS = new Set([
+  '#гравел',
+  '#шоссер',
+  '#эндуранс',
+  '#гоночныйэндуранс',
+  '#аэрошоссер',
+  '#кроссач',
+  '#туринг'
+]);
+const DRIVETRAIN_TAGS = new Set(['#shimano', '#sram', '#электро', '#campagnolo']);
+
+function normalizeTagForMatch(tag) {
+  return String(tag || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^#(\d+_\d+)к$/, '#$1k');
+}
+
+function getFilterGroup(tag, el) {
+  const domGroup = el?.closest?.('.filter-group')?.getAttribute?.('data-filter-group');
+  if (domGroup && Object.prototype.hasOwnProperty.call(FILTER_GROUP_LIMITS, domGroup)) {
+    return domGroup;
+  }
+
+  const lower = String(tag || '').trim().toLowerCase();
+  if (/^#(?:\d+_\d+[кk]|до150[кk])$/i.test(lower)) return 'budget';
+  if (AVAILABILITY_TAGS.has(lower)) return 'availability';
+  if (/^#\d{3}_\d{3}cm$/i.test(lower)) return 'height';
+  if (CLASS_TAGS.has(lower)) return 'class';
+  if (DRIVETRAIN_TAGS.has(lower)) return 'drivetrain';
+  return 'brand';
+}
+
+function extractTagFromPill(pill) {
+  if (!pill || typeof pill.getAttribute !== 'function') return '';
+  const dataTag = pill.getAttribute('data-tag');
+  if (dataTag) return dataTag;
+  const onclickAttr = pill.getAttribute('onclick') || '';
+  const match = onclickAttr.match(/toggleTag\s*\(\s*this\s*,\s*['"]([^'"]+)['"]\s*\)/);
+  return match ? match[1] : '';
+}
+
+function syncFilterPillsUI() {
+  const normalizedSelected = new Set(Array.from(selectedTags).map(normalizeTagForMatch));
+  document.querySelectorAll('.tag-pill').forEach(pill => {
+    const pillTag = extractTagFromPill(pill);
+    if (pillTag && normalizedSelected.has(normalizeTagForMatch(pillTag))) {
+      pill.classList.add('active');
+    } else {
+      pill.classList.remove('active');
+    }
+  });
+}
+
+function applyTagSelection(tagSet, tag, group) {
+  const targetNorm = normalizeTagForMatch(tag);
+  for (const existing of Array.from(tagSet)) {
+    if (normalizeTagForMatch(existing) === targetNorm) {
+      tagSet.delete(existing);
+      return;
+    }
+  }
+
+  const resolvedGroup = group || getFilterGroup(tag);
+  const maxAllowed = FILTER_GROUP_LIMITS[resolvedGroup] || 1;
+  const sameGroupTags = Array.from(tagSet).filter(t => getFilterGroup(t) === resolvedGroup);
+
+  while (sameGroupTags.length >= maxAllowed) {
+    const oldestTag = sameGroupTags.shift();
+    tagSet.delete(oldestTag);
+  }
+
+  tagSet.add(tag);
+}
+
+function postMatchesTag(postTags, postRaw, tag) {
+  const rawTag = String(tag || '').trim().toLowerCase();
+  const normalizedTag = normalizeTagForMatch(rawTag);
+  return (
+    postTags.some(t => t === normalizedTag || t === rawTag || t.includes(normalizedTag)) ||
+    postRaw.includes(normalizedTag) ||
+    postRaw.includes(rawTag)
+  );
+}
+
+function filterPosts(posts, category, activeTags) {
+  const tagsByGroup = new Map();
+  for (const tag of activeTags || []) {
+    const group = getFilterGroup(tag);
+    if (!tagsByGroup.has(group)) {
+      tagsByGroup.set(group, []);
+    }
+    tagsByGroup.get(group).push(tag);
+  }
+
+  return (posts || []).filter(post => {
+    let cat = (post.category || 'bikes').toLowerCase();
+    const tags = (post.tags || []).map(t => String(t).toLowerCase());
+    const raw = (post.rawText || '').toLowerCase();
+
+    const isReview = tags.some(t => t.includes('отзыв')) || raw.includes('#отзыв');
+    const isGuide =
+      tags.some(t => t.includes('полезное') || t.includes('гайд')) ||
+      raw.includes('#полезное') ||
+      raw.includes('#гайд');
+
+    if (isReview) {
+      cat = 'reviews';
+    } else if (isGuide) {
+      cat = 'guides';
+    } else if (cat === 'reviews' || cat === 'guides') {
+      cat = 'bikes';
+    }
+
+    if (category !== cat) return false;
+
+    for (const [group, groupTags] of tagsByGroup.entries()) {
+      const groupMatched =
+        group === 'height'
+          ? groupTags.some(tag => postMatchesTag(tags, raw, tag))
+          : groupTags.every(tag => postMatchesTag(tags, raw, tag));
+      if (!groupMatched) return false;
+    }
+
+    return true;
+  });
+}
+
+function getStartParam() {
+  const tgParam = tg?.initDataUnsafe?.start_param;
+  if (tgParam) return String(tgParam).trim();
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const queryParam = params.get('startapp') || params.get('tgWebAppStartParam');
+    if (queryParam) return String(queryParam).trim();
+  } catch (e) {}
+  return '';
+}
+
+function handleStartParamNavigation(startParam) {
+  if (!startParam || hasHandledDeepLink) return false;
+
+  if (startParam === 'filter') {
+    hasHandledDeepLink = true;
+    setCategory('bikes');
+    setTimeout(() => {
+      const filtersEl = document.getElementById('filters');
+      if (filtersEl) {
+        filtersEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    }, 150);
+    return true;
+  }
+
+  if (startParam === 'calculator') {
+    hasHandledDeepLink = true;
+    setCategory('guides');
+    setTimeout(() => {
+      const calcEl = document.getElementById('size-calculator');
+      if (calcEl) calcEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 300);
+    return true;
+  }
+
+  if (['bikes', 'upgrade_kits', 'components', 'guides', 'reviews', 'winspace'].includes(startParam)) {
+    hasHandledDeepLink = true;
+    setCategory(startParam);
+    return true;
+  }
+
+  return false;
+}
+
 // Переключение главных категорий
 function setCategory(cat) {
   currentCategory = cat;
@@ -101,7 +284,7 @@ function setCategory(cat) {
   }
 
   selectedTags.clear();
-  document.querySelectorAll('.tag-pill').forEach(pill => pill.classList.remove('active'));
+  syncFilterPillsUI();
 
   document.querySelectorAll('.tab-btn').forEach(btn => {
     btn.classList.remove('active');
@@ -134,15 +317,11 @@ function setCategory(cat) {
   renderCatalog();
 }
 
-// Переключение фильтра-тега
+// Переключение фильтра-тега (single-select по группам, до 2 диапазонов FIFO по росту)
 function toggleTag(el, tag) {
-  if (selectedTags.has(tag)) {
-    selectedTags.delete(tag);
-    el.classList.remove('active');
-  } else {
-    selectedTags.add(tag);
-    el.classList.add('active');
-  }
+  const group = getFilterGroup(tag, el);
+  applyTagSelection(selectedTags, tag, group);
+  syncFilterPillsUI();
   renderCatalog();
 }
 
@@ -150,7 +329,11 @@ function toggleTag(el, tag) {
 async function loadProducts() {
   const catalogEl = document.getElementById('catalog');
   const CACHE_KEY = 'lrl_catalog_cache_v1';
-  
+  const startParam = getStartParam();
+
+  // Мгновенно обрабатываем параметры запуска (например, ?startapp=filter или calculator)
+  handleStartParamNavigation(startParam);
+
   // 1. МГНОВЕННЫЙ СТАРТ: если есть кэш — отрисовываем за 0 мс без спиннера
   try {
     const cachedRaw = localStorage.getItem(CACHE_KEY);
@@ -159,9 +342,8 @@ async function loadProducts() {
       if (Array.isArray(cachedData) && cachedData.length > 0) {
         postsData = cachedData;
         renderCatalog();
-        
-        // Если перешли по диплинку — сразу прыгаем к товару
-        const startParam = tg?.initDataUnsafe?.start_param;
+
+        // Если перешли по диплинку товара — сразу прыгаем к карточке
         if (startParam && startParam.startsWith('bike_')) {
           handleBikeDeepLink(startParam);
         }
@@ -175,7 +357,7 @@ async function loadProducts() {
   try {
     const response = await fetch('./products.json?v=' + Date.now());
     if (!response.ok) throw new Error('products.json not found');
-    
+
     const freshData = await response.json();
     const freshRaw = JSON.stringify(freshData);
     let cachedRaw = null;
@@ -189,19 +371,12 @@ async function loadProducts() {
       try {
         localStorage.setItem(CACHE_KEY, freshRaw);
       } catch (e) {}
-      
-      const startParam = tg?.initDataUnsafe?.start_param;
-      if (startParam === 'calculator') {
-        setCategory('guides');
-        setTimeout(() => {
-          const calcEl = document.getElementById('size-calculator');
-          if (calcEl) calcEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        }, 300);
-      } else if (startParam && startParam.startsWith('bike_')) {
+
+      if (startParam && startParam.startsWith('bike_') && !hasHandledDeepLink) {
         renderCatalog();
         handleBikeDeepLink(startParam);
-      } else if (startParam && ['bikes', 'upgrade_kits', 'components', 'guides', 'reviews', 'winspace'].includes(startParam)) {
-        setCategory(startParam);
+      } else if (!hasHandledDeepLink && handleStartParamNavigation(startParam)) {
+        // Навигация по startParam сама вызвала setCategory/renderCatalog
       } else {
         renderCatalog();
       }
@@ -226,32 +401,7 @@ function renderCatalog() {
     return;
   }
 
-  const filtered = postsData.filter(post => {
-    let cat = (post.category || 'bikes').toLowerCase();
-    const tags = (post.tags || []).map(t => t.toLowerCase());
-    const raw = (post.rawText || '').toLowerCase();
-
-    const isReview = tags.some(t => t.includes('отзыв')) || raw.includes('#отзыв');
-    const isGuide = tags.some(t => t.includes('полезное') || t.includes('гайд')) || raw.includes('#полезное') || raw.includes('#гайд');
-    
-    if (isReview) {
-      cat = 'reviews';
-    } else if (isGuide) {
-      cat = 'guides';
-    } else if (cat === 'reviews' || cat === 'guides') {
-      cat = 'bikes'; 
-    }
-
-    if (currentCategory !== cat) return false;
-
-    for (let tag of selectedTags) {
-      const cleanTag = tag.toLowerCase().replace('к', 'k');
-      const match = tags.some(t => t.includes(cleanTag)) || raw.includes(cleanTag);
-      if (!match) return false;
-    }
-
-    return true;
-  });
+  const filtered = filterPosts(postsData, currentCategory, selectedTags);
 
   if (filtered.length === 0) {
     catalogEl.innerHTML = '<div class="status-msg">🚴‍♂️ Ничего не найдено по выбранным фильтрам</div>';
@@ -317,6 +467,11 @@ window.setCategory = setCategory;
 window.toggleTag = toggleTag;
 window.loadProducts = loadProducts;
 window.renderCatalog = renderCatalog;
+window.getFilterGroup = getFilterGroup;
+window.applyTagSelection = applyTagSelection;
+window.filterPosts = filterPosts;
+window.getStartParam = getStartParam;
+window.handleStartParamNavigation = handleStartParamNavigation;
 
 // Надежный запуск: если DOM уже готов — стартуем сразу, если нет — ждем DOMContentLoaded
 if (document.readyState === 'loading') {

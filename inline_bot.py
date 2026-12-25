@@ -54,7 +54,7 @@ CHANNEL_ID = os.getenv("CHANNEL_ID", "@LifeRideLife")
 PRODUCTS_URL = "https://jora71441-design.github.io/LifeRideLife/products.json"
 BASE_IMG_URL = "https://jora71441-design.github.io/LifeRideLife"
 CHANNEL_CTA_TEXT = "🚲 Подобрать вариант под себя"
-CHANNEL_CTA_URL = "https://t.me/liferidelife_bot/app"
+CHANNEL_CTA_URL = "https://t.me/liferidelife_bot/app?startapp=filter"
 
 ALBUM_BUFFER_DELAY = 2.0
 MAX_DRAFTS_IN_MEMORY = 20

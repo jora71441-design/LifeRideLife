@@ -354,7 +354,7 @@ class TestChannelPostCTAKeyboard(unittest.TestCase):
             self.assertEqual(len(kb.inline_keyboard[0]), 1)
             btn = kb.inline_keyboard[0][0]
             self.assertEqual(btn.text, "🚲 Подобрать вариант под себя")
-            self.assertEqual(btn.url, "https://t.me/liferidelife_bot/app")
+            self.assertEqual(btn.url, "https://t.me/liferidelife_bot/app?startapp=filter")
             self.assertIsNone(btn.web_app)
             self.assertIsNone(btn.callback_data)
 
@@ -381,7 +381,7 @@ class TestChannelPostCTAKeyboard(unittest.TestCase):
             self.assertEqual(sched_kwargs["parse_mode"], "HTML")
             self.assertEqual(
                 sched_kwargs["reply_markup"].inline_keyboard[0][0].url,
-                "https://t.me/liferidelife_bot/app",
+                "https://t.me/liferidelife_bot/app?startapp=filter",
             )
 
             # Проверяем отправку reply_markup при мгновенной публикации («✅ В канал сейчас»)
@@ -413,7 +413,7 @@ class TestChannelPostCTAKeyboard(unittest.TestCase):
             )
             self.assertEqual(
                 pub_kwargs["reply_markup"].inline_keyboard[0][0].url,
-                "https://t.me/liferidelife_bot/app",
+                "https://t.me/liferidelife_bot/app?startapp=filter",
             )
 
             # Проверяем: правка цены + постановка в очередь передаёт обновлённые метаданные в enqueue_post
